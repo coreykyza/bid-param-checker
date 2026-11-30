@@ -405,10 +405,12 @@ _POOL_RR = {"n": 0}
 def _tier_class(entry):
     tag = _provider_tag(entry)
     if tag == "tf":
-        return "gpt"        # 真 API 的 gpt 系（质量优先档）
+        return "gpt"        # 真 API 的 gpt 系
+    if tag == "pay":
+        return "pay"        # DeepSeek 官方付费：单独一档，不参与 tf 通道的轮转
     if tag:
-        return "cn"         # tf 国内通道（免费额度档，互为等价）
-    return "main"           # 火山（定量兜底档）
+        return "cn"         # tf 国内通道（免费额度档，互为等价，可互轮）
+    return "main"           # 火山（免费额度主档）
 
 
 def _rotate_within_tier(entries):
@@ -542,14 +544,18 @@ VERIFY_POOL = _apply_pool_strategy(VERIFY_POOL)
 _TF_SUBPOOL = [m for m in MODEL_POOL if str(m).startswith("tf:")]
 _CN_SUBPOOL = [m for m in MODEL_POOL if not str(m).startswith("tf:")]
 _CN_VERIFY_POOL = [m for m in VERIFY_POOL if not str(m).startswith("tf:")] or VERIFY_POOL
+# v3.3.0：gpt 模式必须真的把 tf:gpt 提到最前——
+#   否则池策略 fast 把火山排前面后，gpt 模式等于 cn 模式，下拉选项就失去意义了。
+_GPT_SUBPOOL = ([m for m in MODEL_POOL if _provider_tag(m) == "tf"]
+                + [m for m in MODEL_POOL if _provider_tag(m) != "tf"])
 
 
 def _pick_pool(role, pool_mode):
     if role == "verify":
-        return _CN_VERIFY_POOL                      # 核验恒定火山，不受下拉影响
+        return _CN_VERIFY_POOL                      # 核验：火山优先 + 付费兜底，不受下拉影响
     if pool_mode == "cn":
-        return _CN_SUBPOOL if _CN_SUBPOOL else MODEL_POOL
-    return MODEL_POOL                              # 判定默认 tf:gpt 优先
+        return _CN_SUBPOOL if _CN_SUBPOOL else MODEL_POOL   # cn：火山 → 付费 → tf
+    return _GPT_SUBPOOL if _GPT_SUBPOOL else MODEL_POOL      # gpt：tf:gpt 优先 → 火山 → 付费 → 其余 tf
 
 DEAD_FILE = BASE / "model_deadlist.json"
 _dead_lock = threading.Lock()

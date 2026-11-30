@@ -1,5 +1,20 @@
 # Changelog
 
+## [3.3.1] - 2026-11-30 · 路由顺序改为 火山 → DeepSeek 付费 → tf
+
+用户指定顺序。`LLM_POOL_STRATEGY=fast` 下池为：火山 5 个 → `pay:deepseek-flash`（官方付费）→ tf 四通道。
+
+- 新增 provider tag `pay`（DeepSeek 官方付费，`https://api.deepseek.com/v1`，`thinking=disabled` 必配，否则 reasoning 吃光 max_tokens 导致 content 空）
+- 修 `_tier_class`：`pay` 曾被归成 `cn` 档，导致轮转时把付费通道跳过（实测 2 并发时有一个直接落到 tf）。现单独成档，付费通道优先且必被尝试
+- 修 gpt 模式：池策略 fast 把火山排前面后，gpt 模式等于 cn 模式。新增 `_GPT_SUBPOOL` 让 gpt 模式真的把 `tf:gpt` 提到最前
+- 核验池追加 `pay:deepseek-flash` 兜底（doubao 只剩 20% 额度）
+
+### 实测
+- 正常（火山优先）：6 并发 2.8s，分散到 5 个火山模型
+- 火山全部额度用尽 → 6 并发 **1.1s** 全走付费通道（比火山免费还快）
+- 材料一 14/7（10.8s）、材料二 13/8（9.9s），与基线一致
+- ⚠️ DeepSeek 官方余额仅 **¥9.86**，用之前需充值，否则付费档会因余额不足而失效
+
 ## [3.3.0] - 2026-11-30 · 四通道接入 + 主动探活 + 池策略开关
 
 ### 转机：cn 通道其实可用（推翻 3.2.9 的"不可用"结论）
