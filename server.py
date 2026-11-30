@@ -555,6 +555,12 @@ def _pick_pool(role, pool_mode):
         return _CN_VERIFY_POOL                      # 核验：火山优先 + 付费兜底，不受下拉影响
     if pool_mode == "cn":
         return _CN_SUBPOOL if _CN_SUBPOOL else MODEL_POOL   # cn：火山 → 付费 → tf
+    # gpt 模式：只有 tf:gpt 通道【当前真的可用】时才把它提到最前。
+    # 否则（探活失败/冷却中）直接按 cn 池走 —— 否则一次请求要在 3 个 gpt 模型上
+    # 各白等 15 秒超时（实测 ECS 到 gpt 通道 read timeout），用户体感就是"卡死"。
+    tf_up = _PROVIDER_HEALTH.get("tf", {}).get("ok", True) and not _provider_cooldown("tf")
+    if not tf_up:
+        return _CN_SUBPOOL if _CN_SUBPOOL else MODEL_POOL
     return _GPT_SUBPOOL if _GPT_SUBPOOL else MODEL_POOL      # gpt：tf:gpt 优先 → 火山 → 付费 → 其余 tf
 
 DEAD_FILE = BASE / "model_deadlist.json"
@@ -650,6 +656,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "verify_pool": VERIFY_POOL,
                 "providers": {"primary": PROVIDER, "extra": sorted(_EXTRA_PROVIDERS.keys())},
                 "cn_grade_pool": _CN_SUBPOOL,
+                # gpt 模式当前实际用的池（tf:gpt 通道不可用时会自动退化成 cn 池）
+                "gpt_grade_pool_effective": (_GPT_SUBPOOL
+                                             if _PROVIDER_HEALTH.get("tf", {}).get("ok", True) and not _provider_cooldown("tf")
+                                             else _CN_SUBPOOL),
+                "tf_gpt_channel_up": bool(_PROVIDER_HEALTH.get("tf", {}).get("ok", True)),
                 "verify_pool_effective": _CN_VERIFY_POOL,   # 核验恒定火山（已剔除 tf:），与下拉无关
                 "verify_fixed": True,
                 "dead_models": list(dead_now.keys()),
@@ -657,10 +668,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "dead_ttl_sec": DEAD_TTL_SEC,
                 # provider 并发闸状态：在途/上限/被跳过次数（诊断 tf 限流用）
                 "provider_gates": {k or "main": dict(v) for k, v in _PROVIDER_STATS.items()},
-                # 各 provider 的并发上限与排队等待（秒）
+                # 各 provider 的并发上限与排队等待（秒）—— 列出【所有已配置通道】，
+                # 不只是用过的，这样能直接看出四条 tf 通道各自独立限流
                 "provider_gate_config": {
                     (k or "main"): {"max_concurrency": _provider_limit(k)[0], "queue_wait_sec": _provider_wait(k)}
-                    for k in list(_PROVIDER_STATS.keys()) or ["tf", ""]
+                    for k in ([""] + sorted(_EXTRA_PROVIDERS.keys()))
                 },
                 # 处于冷却中的 provider（上游刚回过并发限流，暂不尝试）
                 "provider_cooldown": {k or "main": round(v - time.time(), 1)

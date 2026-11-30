@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.3.2] - 2026-11-30 · gpt 模式跟随通道健康度 + 全通道闸门可视化
+
+- **gpt 模式动态降级**：原先 gpt 模式无条件把 `tf:gpt` 提到最前，但生产 ECS 到该通道 read timeout（探活 15s 失败），
+  导致每次请求在 3 个 gpt 模型上各白等 15 秒超时。现在只要探活显示 tf-gpt 不可用或处于冷却，gpt 模式直接按 cn 池走。
+- `/health` 新增 `tf_gpt_channel_up`、`gpt_grade_pool_effective`（gpt 模式当前实际用的池）。
+- `/health` 的 `provider_gate_config` 改为列出**全部已配置通道**（原来只列用过的），可直接看出四条 tf 通道各自独立限流：
+  `tf` 2 路/等 8s、`tfds`/`tfcn`/`tfkm` 各 1 路/等 2s、`pay` 8 路、`main` 6 路。
+
 ## [3.3.1] - 2026-11-30 · 路由顺序改为 火山 → DeepSeek 付费 → tf
 
 用户指定顺序。`LLM_POOL_STRATEGY=fast` 下池为：火山 5 个 → `pay:deepseek-flash`（官方付费）→ tf 四通道。
