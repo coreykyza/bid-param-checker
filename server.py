@@ -165,7 +165,8 @@ for _tag in [t.strip().upper() for t in _cfg("LLM_EXTRA_TAGS", default="BAILIAN,
 
 
 def _resolve(model):
-    """池条目 → (真实模型名, key, url, thinking)。支持 `bailian:qwen4-max` 前缀。"""
+    """池条目 → (真实模型名, key, url, thinking)。支持 `bailian:qwen4-max` 前缀。
+    注意：只按【第一个】冒号切，否则 `tfds:cn:deepseek-v4-flash` 会被切坏。"""
     tag, real = "", model
     if ":" in model:
         tag, real = model.split(":", 1)
@@ -243,6 +244,91 @@ def _record_route_error(entry, code, detail):
         pass
 
 
+# ---- 主动健康探测（v3.3.0）----
+# 背景：TokenFuture 的通道会"时不时断开或降级"（平台状态页会变、通道会 502/429）。
+# 被动做法是等用户请求撞上再切，代价是那一次请求白等 8 秒甚至 30 秒。
+# 主动做法：后台每 LLM_HEALTH_INTERVAL 秒（默认 180）用极小请求（max_tokens=8）探一遍
+#   每个 provider，挂了就立刻进冷却（后续请求直接跳过），恢复了就自动出冷却。
+# 探活结果写进 /health 的 provider_health，可以从外网直接看每个通道当前状态。
+_PROVIDER_HEALTH = {}   # tag -> {"ok":bool,"latency_ms":int,"ts":"HH:MM:SS","model":str,"error":str}
+
+
+def _provider_probe_targets():
+    """按池里出现的 provider 顺序，取每个 tag 的首个模型作为探活目标。"""
+    seen, out = set(), []
+    for entry in MODEL_POOL:
+        tag = _provider_tag(entry)
+        if tag in seen:
+            continue
+        seen.add(tag)
+        real, key, url, thinking = _resolve(entry)
+        probe_model = _cfg(f"LLM_{tag.upper()}_PROBE_MODEL", default="") if tag else ""
+        out.append((tag, probe_model or real, key, url, thinking))
+    return out
+
+
+def _health_probe_once():
+    timeout = float(_cfg("LLM_HEALTH_TIMEOUT", default="15") or 15)
+    for tag, model, key, url, thinking in _provider_probe_targets():
+        if not key or not url:
+            continue
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": "ping，只回一个字符 1"}],
+            "max_tokens": 8,
+            "temperature": 0,
+        }
+        if thinking in ("enabled", "disabled"):
+            payload["thinking"] = {"type": thinking}
+        t0 = time.time()
+        ok, err = False, ""
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+                json.loads(resp.read().decode("utf-8"))
+                ok = True
+        except urllib.error.HTTPError as e:
+            err = f"HTTP {e.code}: {e.read().decode('utf-8', 'ignore')[:120]}"
+        except Exception as e:
+            err = str(e)[:120]
+        ms = int((time.time() - t0) * 1000)
+        _PROVIDER_HEALTH[tag] = {
+            "ok": ok, "latency_ms": ms, "ts": datetime.now().strftime("%H:%M:%S"),
+            "model": model, "error": err,
+        }
+        # 探活失败 → 立刻冷却（非主 provider）；成功 → 清零失败计数、自动出冷却
+        if not ok:
+            cool = _provider_start_cooldown(tag) if tag else 0
+            sys.stderr.write(f"[probe] {tag or 'main'} 不通（{err[:60]}）→ 冷却 {cool}s\n")
+            _record_route_error(f"probe:{tag or 'main'}", "PROBE_FAIL", err)
+        else:
+            _provider_on_success(tag)
+            if _PROVIDER_COOL.pop(tag, None) is not None:
+                sys.stderr.write(f"[probe] {tag or 'main'} 已恢复，解除冷却\n")
+
+
+def _health_probe_loop():
+    try:
+        interval = int(_cfg("LLM_HEALTH_INTERVAL", default="180"))
+    except ValueError:
+        interval = 180
+    if interval <= 0:
+        sys.stderr.write("[probe] LLM_HEALTH_INTERVAL<=0，主动探活已关闭\n")
+        return
+    time.sleep(3)   # 让服务先起完
+    while True:
+        try:
+            _health_probe_once()
+        except Exception as e:
+            sys.stderr.write(f"[probe] 探测异常：{e}\n")
+        time.sleep(interval)
+
+
 def _provider_limit(tag):
     """某 provider 的在途上限。tag 为空表示主 provider（火山）。"""
     if tag not in _PROVIDER_CONC:
@@ -309,6 +395,65 @@ def _provider_tag(entry):
     return ""
 
 
+# ---- 同档轮转（v3.3.0）----
+# 目的：把并发分片均匀铺到"同一档"的多个通道上，而不是全挤在池头。
+# 只轮转前缀里"同档"的那一段（tf 国内三通道 = 同一档，互相轮转；
+# 火山不在这一档里，永远留在最后兜底），所以优先级语义不变。
+_POOL_RR = {"n": 0}
+
+
+def _tier_class(entry):
+    tag = _provider_tag(entry)
+    if tag == "tf":
+        return "gpt"        # 真 API 的 gpt 系（质量优先档）
+    if tag:
+        return "cn"         # tf 国内通道（免费额度档，互为等价）
+    return "main"           # 火山（定量兜底档）
+
+
+def _rotate_within_tier(entries):
+    if len(entries) < 2:
+        return entries
+    first_cls = _tier_class(entries[0])
+    end = 1
+    while end < len(entries) and _tier_class(entries[end]) == first_cls:
+        end += 1
+    head, tail = entries[:end], entries[end:]
+    if len(head) < 2:
+        return entries
+    k = _POOL_RR["n"] % len(head)
+    _POOL_RR["n"] = (_POOL_RR["n"] + 1) % 100000
+    return head[k:] + head[:k] + tail
+
+
+# ---- prompt 合并适配（v3.3.0）----
+# 背景：TokenFuture 的 cn: 通道（glm / deepseek / kimi）是网页版账号池镜像，
+#   **丢弃 system 消息、也不认 response_format**，但把同样的指令塞进 user 消息就完全正常
+#   （实测：system=「只回 BANANA」→ 回"你好我是GLM…"；同指令塞 user → 精确回 BANANA；
+#    真实判定任务四个通道都能返回合规 JSON 且判定正确）。
+# 用法：.env 里给该 provider 加一行 LLM_<TAG>_PROMPT_STYLE=merged
+#   → 发请求时把 system 内容拼到第一条 user 之前，其余不变（gpt 通道不配就是原样发 system）。
+def _apply_prompt_style(payload, tag):
+    if not tag:
+        return payload
+    style = _cfg(f"LLM_{tag.upper()}_PROMPT_STYLE", default="").strip().lower()
+    if style != "merged":
+        return payload
+    msgs = payload.get("messages") or []
+    sys_parts = [str(m.get("content") or "") for m in msgs if m.get("role") == "system"]
+    if not sys_parts:
+        return payload
+    rest = [dict(m) for m in msgs if m.get("role") != "system"]
+    prefix = "\n\n".join(p for p in sys_parts if p).strip()
+    merged_idx = next((i for i, m in enumerate(rest) if m.get("role") == "user"), -1)
+    if merged_idx >= 0:
+        rest[merged_idx]["content"] = f"{prefix}\n\n----\n{rest[merged_idx].get('content') or ''}"
+    else:
+        rest.insert(0, {"role": "user", "content": prefix})
+    payload["messages"] = rest
+    return payload
+
+
 # 本次请求内已被上游判定为限流的 provider：余下同 provider 的模型一律跳过，
 # 避免"每个 tf 模型各白等 30s"这种最坏 90s 的叠加。
 _SKIP_PROVIDERS = threading.local()
@@ -364,6 +509,32 @@ def _pool(key, fallback):
 
 MODEL_POOL = _pool("LLM_MODEL_POOL", MODEL)
 VERIFY_POOL = _pool("LLM_VERIFY_POOL", VERIFY_MODEL) or MODEL_POOL
+
+
+def _apply_pool_strategy(pool):
+    """池策略（v3.3.0）：决定"火山"和"tf 免费通道"谁排前面。
+
+    实测依据（2026-11-30，材料一 21 行 13 片）：
+      · 火山（真 API）：13 片约 9s，6 并发单发 1.5-2s
+      · tf 国内通道（网页镜像）：13 片约 41s；单发 4-8s，kimi 并发下可到 25s+
+    两者质量一致（都是 14/7），但吞吐差 4-5 倍。
+
+    fast（默认）：火山优先，tf 各通道排后面当"免费额度兜底"——
+        平时快；火山额度用满（SetLimitExceeded）时自动降级到 tf，服务不中断。
+    free：tf 优先，火山兜底——省火山额度，代价是整轮慢 3-5 倍。
+    """
+    strat = _cfg("LLM_POOL_STRATEGY", default="fast").strip().lower()
+    if strat != "free":
+        main, other = [], []
+        for m in pool:
+            (other if _provider_tag(m) else main).append(m)
+        if main and other:
+            return main + other
+    return pool
+
+
+MODEL_POOL = _apply_pool_strategy(MODEL_POOL)
+VERIFY_POOL = _apply_pool_strategy(VERIFY_POOL)
 # 模型选择（前端「上传与配置」枚举，请求体带 poolMode）——只控制【判定】模型：
 #   gpt（默认，慢但准）——判定走 MODEL_POOL（tf:gpt 优先）
 #   cn（快，国内火山）——判定走 MODEL_POOL 剔除 tf: 后的国内池
@@ -492,6 +663,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "provider_fail_counts": {k or "main": v for k, v in _PROVIDER_FAILS.items()},
                 # 最近 12 条路由失败（远程诊断用，不用连服务器看日志）
                 "last_route_errors": list(_ROUTE_ERRORS),
+                # 每个通道的主动探活结果（ok / 延迟 / 探测时间 / 失败原因）
+                "provider_health": {k or "main": v for k, v in _PROVIDER_HEALTH.items()},
+                "health_interval_sec": int(_cfg("LLM_HEALTH_INTERVAL", default="180") or 180),
             })
             return
         if self.path.startswith("/api/admin/clear-dead"):
@@ -569,18 +743,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             _save_dead({})
             sys.stderr.write("[route] 池内模型全部拉黑，清空黑名单重试一轮\n")
             candidates = list(pool)
+        # v3.3.0：同档内轮转起始点 —— 否则所有分片都从池头撞同一个通道，
+        # 头部通道排满、尾部通道闲着（实测：13 片全挤 tfds 要 41s，分散到三通道快得多）。
+        # 只在前缀"同档"内轮转（qpt 类：tf 国内三通道互轮；火山永远在最后兜底），不打乱优先级。
+        candidates = _rotate_within_tier(candidates)
         last_error = None
         _provider_skip_reset()
+        failed_tags = set()   # 本请求内已被闸门拒过的 provider，避免同一 tag 重复等 8 秒
         for entry in candidates:
             real_model, use_key, use_url, use_thinking = _resolve(entry)
             # ---- provider 并发闸：抢不到槽位立刻换下一个模型，绝不在上游白等 30s ----
             ptag = _provider_tag(entry)
             if _provider_skipped(ptag):
                 continue
+            if ptag in failed_tags:
+                continue
             if _provider_cooldown(ptag):
                 continue
             if not _provider_try_acquire(ptag):
-                sys.stderr.write(f"[route] {entry} provider[{ptag or 'main'}] 并发已满({_provider_limit(ptag)[0]}路)，立即跳过不等上游\n")
+                sys.stderr.write(f"[route] {entry} provider[{ptag or 'main'}] 并发已满({_provider_limit(ptag)[0]}路)，跳过该 provider 其余条目\n")
+                failed_tags.add(ptag)
                 continue
             try:
                 payload = {
@@ -599,6 +781,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     payload["thinking"] = {"type": "disabled"}
                 elif use_thinking == "qwen-no-think":
                     payload["enable_thinking"] = False
+                # v3.3.0：prompt 合并适配（TokenFuture 的 cn: 通道必须用这个）
+                payload = _apply_prompt_style(payload, ptag)
                 req = urllib.request.Request(
                     use_url,
                     data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -693,6 +877,9 @@ if __name__ == "__main__":
         print("[bid-checker proxy] WARNING: .env 未配置 LLM_API_KEY，真实核验不可用（HTML 会走演示模式）")
     print(f"[bid-checker proxy] 本机打开 http://localhost:{PORT}/index.html；外网访问请用 http://<服务器公网IP>:{PORT}/index.html")
     print("[bid-checker proxy] 注意：监听 0.0.0.0 后，任何能访问该端口的人都能调用你的 API Key，务必用安全组限制来源 IP")
+    # v3.3.0：后台主动探活（通道会时不时断开/降级，不能等用户请求撞上才发现）
+    threading.Thread(target=_health_probe_loop, daemon=True).start()
+    print(f"[bid-checker proxy] 主动探活={_cfg('LLM_HEALTH_INTERVAL', default='180')}s/轮 目标={len(_provider_probe_targets())}个provider")
     with ReusableTCPServer(("0.0.0.0", PORT), Handler) as httpd:
         try:
             httpd.serve_forever()

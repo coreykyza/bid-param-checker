@@ -109,7 +109,14 @@ for (const tag of String(cfg('LLM_EXTRA_TAGS') || 'BAILIAN,BAILIAN_KIMI').split(
 }
 function resolve(model) {
   let tag = '', real = model;
-  if (model.includes(':')) { [tag, real] = model.split(':', 2); tag = tag.toLowerCase(); }
+  if (model.includes(':')) {
+    // 注意：JS 的 split(':', 2) 是"取前 2 段"，会把 tfds:cn:deepseek-v4-flash 截成
+    // ['tfds','cn']，模型名直接丢掉 → 上游报 Model "cn" not supported。
+    // 必须按第一个冒号切（等价于 Python 的 split(":", 1)）。
+    const i = model.indexOf(':');
+    tag = model.slice(0, i).toLowerCase();
+    real = model.slice(i + 1);
+  }
   if (tag && EXTRA[tag]) return { real, tag, ...EXTRA[tag] };
   return { real, tag, key: KEY, url: API, thinking: THINKING };
 }
@@ -125,8 +132,19 @@ const splitPool = (raw, fallback) => {
   const a = String(raw || '').split(',').map(s => s.trim()).filter(Boolean);
   return a.length ? a : [fallback];
 };
-const MODELS = splitPool(cfg('LLM_MODEL_POOL'), MODEL_NAME);
+const MODELS_RAW = splitPool(cfg('LLM_MODEL_POOL'), MODEL_NAME);
 const VERIFY_MODELS = splitPool(cfg('LLM_VERIFY_POOL'), VERIFY_MODEL);
+
+// v3.3.0：池策略（对齐 server.py）——fast=火山优先/tf 兜底（默认），free=tf 优先/火山兜底
+function applyPoolStrategy(pool) {
+  const strat = String(cfg('LLM_POOL_STRATEGY') || 'fast').trim().toLowerCase();
+  if (strat === 'free') return pool;
+  const isMain = m => !m.includes(':');
+  const main = pool.filter(isMain);
+  const other = pool.filter(m => !isMain(m));
+  return (main.length && other.length) ? main.concat(other) : pool;
+}
+const MODELS = applyPoolStrategy(MODELS_RAW);
 
 // v3.2.9：provider 并发闸（对齐 server.py）
 // TokenFuture 账号级上限约 3 路，超出的请求在上游挂 30s 才回 429 —— 那是纯浪费。
@@ -141,9 +159,25 @@ function providerLimit(tag) {
   }
   return PROVIDER_LIMIT[tag];
 }
-function providerAcquire(tag) {
-  if (PROVIDER_INFLIGHT[tag] < providerLimit(tag)) { PROVIDER_INFLIGHT[tag]++; return true; }
-  return false;
+// v3.2.9/v3.3.0：provider 并发闸（对齐 server.py 的有界排队）
+// 抢不到槽位时在【本地】等待，最多等 LLM_<TAG>_QUEUE_WAIT 秒（默认 8），
+// 等不到才跳过换下一个模型 —— 绝不能一撞满就立刻失败（单通道池会把所有分片全丢掉）。
+const PROVIDER_QUEUE_WAIT = {};
+function providerWait(tag) {
+  if (PROVIDER_QUEUE_WAIT[tag] === undefined) {
+    const key = `LLM_${tag.toUpperCase()}_QUEUE_WAIT`;
+    PROVIDER_QUEUE_WAIT[tag] = parseFloat(cfg(key) || (tag ? '8' : '0')) || 0;
+  }
+  return PROVIDER_QUEUE_WAIT[tag];
+}
+async function providerAcquire(tag) {
+  const deadline = Date.now() + providerWait(tag) * 1000;
+  while (PROVIDER_INFLIGHT[tag] >= providerLimit(tag)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise(r => setTimeout(r, 60));
+  }
+  PROVIDER_INFLIGHT[tag]++;
+  return true;
 }
 function providerRelease(tag) { PROVIDER_INFLIGHT[tag] = Math.max(0, PROVIDER_INFLIGHT[tag] - 1); }
 const DEFAULT_URLS = {
@@ -170,7 +204,7 @@ async function callWithFallback(pool, body) {
     const { real, key, url, thinking, tag } = resolve(entry);
     if (skipProvider.has(tag)) continue;
     // provider 并发闸：抢不到槽位立刻换下一个模型，不在上游白等 30s
-    if (!providerAcquire(tag)) {
+    if (!(await providerAcquire(tag))) {
       console.log(`\n  ⚠ ${entry} provider[${tag || 'main'}] 并发已满(${providerLimit(tag)}路)，立即跳过`);
       last = new Error(`provider ${tag} concurrency full`);
       continue;
@@ -179,6 +213,18 @@ async function callWithFallback(pool, body) {
     if (thinking === 'enabled' || thinking === 'disabled') msg.thinking = { type: thinking };
     else if (thinking === 'kimi') { msg.temperature = 0.6; msg.thinking = { type: 'disabled' }; }
     else if (thinking === 'qwen-no-think') msg.enable_thinking = false;
+    // v3.3.0：prompt 合并适配（TokenFuture 的 cn: 通道丢弃 system，必须并进 user）
+    if (tag && String(cfg(`LLM_${tag.toUpperCase()}_PROMPT_STYLE`) || '').toLowerCase() === 'merged') {
+      const sysParts = (msg.messages || []).filter(m => m.role === 'system').map(m => String(m.content || ''));
+      if (sysParts.length) {
+        const rest = (msg.messages || []).filter(m => m.role !== 'system').map(m => ({ ...m }));
+        const prefix = sysParts.join('\n\n').trim();
+        const ui = rest.findIndex(m => m.role === 'user');
+        if (ui >= 0) rest[ui].content = `${prefix}\n\n----\n${rest[ui].content || ''}`;
+        else rest.unshift({ role: 'user', content: prefix });
+        msg.messages = rest;
+      }
+    }
     try {
       try {
         const resp = await fetch(url, {

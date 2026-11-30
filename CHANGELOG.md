@@ -1,5 +1,38 @@
 # Changelog
 
+## [3.3.0] - 2026-11-30 · 四通道接入 + 主动探活 + 池策略开关
+
+### 转机：cn 通道其实可用（推翻 3.2.9 的"不可用"结论）
+TokenFuture 的 `cn:` 通道（glm / deepseek / kimi）确实**丢弃 system 消息、也不认 `response_format`**，但把同样指令**合并进 user 消息**后完全正常：
+- 「只回 BANANA」：system → 回"你好我是GLM…"；合并进 user → 精确回 `BANANA`（四通道全部遵守，含 gpt）
+- 真实判定任务（RAID 案）：四通道全部返回合规 JSON，判定均为 `negative`（正确）
+→ 新增 `LLM_<TAG>_PROMPT_STYLE=merged`：发请求时自动把 system 内容拼到第一条 user 之前。server.py 与回归脚本同步实现。
+
+### 四通道实测（材料一 21 行 / 13 片，各通道单独跑）
+| 通道 | 模型 | 结论 | 耗时 |
+|---|---|---|---|
+| ds | cn:deepseek-v4-flash | 14/7 ✅ | 44.7s |
+| glm | cn:glm-5.3-flash | 14/7 ✅ | 51.5s |
+| kimi | cn:kimi-k3.1-pro | 14/7 ✅ | 83.1s |
+| gpt | gpt-6.2-sol | 基线 | — |
+| 火山 | deepseek-v4-flash-ga | 14/7 ✅ | **9.2s** |
+结论一致，质量无差异；但 **tf 通道吞吐只有火山的 1/5**（单发 4-8s vs 1.5-2s，并发下 kimi 可到 25s+）。
+
+### 路由规则
+- **池策略开关** `LLM_POOL_STRATEGY`：
+  - `fast`（默认）火山优先、tf 通道兜底 —— 平时快，火山额度用满时自动降级 tf，服务不断
+  - `free` tf 优先、火山兜底 —— 省火山额度，整轮慢 3-5 倍
+- **同档轮转**：分片不再全挤池头，按请求序号在同档通道间轮转（实测 6 并发火山从 4.5s 起，模型分散到 5 个）
+- **同 provider 失败不再重复等**：闸门拒过一次的 tag 本请求内直接跳过（原来每个同 tag 条目各等 8 秒）
+- **主动探活**：后台每 `LLM_HEALTH_INTERVAL`（默认 180s）用 8-token 小请求探每个通道，挂了立刻冷却、恢复自动解除；`/health` 新增 `provider_health`
+- tf 通道并发上限调到 **1 路**（实测设 2 仍会撞上游 `gateway_concurrency_limit`），等槽位只等 2 秒
+
+### 修复
+- 回归脚本 `resolve()` 用 `split(':', 2)` —— JS 的第二个参数是"取几段"，把 `tfds:cn:deepseek-v4-flash` 截成 `tfds`+`cn`，上游报 `Model "cn" not supported`。改为按首个冒号切。
+
+### 验证
+材料一 14/7（11.1s）、材料二 13/8（9.8s），与基线一致，两份材料 5 条验收全过。
+
 ## [3.2.9] - 2026-11-27 · TokenFuture 并发限流根治 + 判定方向修正
 
 ### 根因（实测数据，非推测）
