@@ -247,7 +247,7 @@ def _record_route_error(entry, code, detail):
 # ---- 主动健康探测（v3.3.0）----
 # 背景：TokenFuture 的通道会"时不时断开或降级"（平台状态页会变、通道会 502/429）。
 # 被动做法是等用户请求撞上再切，代价是那一次请求白等 8 秒甚至 30 秒。
-# 主动做法：后台每 LLM_HEALTH_INTERVAL 秒（默认 900）用极小请求（max_tokens=1）探一遍
+# 主动做法：后台每 LLM_HEALTH_INTERVAL 秒（默认 14400=4小时）用极小请求（max_tokens=1）探一遍
 #   每个 provider，挂了就立刻进冷却（后续请求直接跳过），恢复了就自动出冷却。
 # 探活结果写进 /health 的 provider_health，可以从外网直接看每个通道当前状态。
 _PROVIDER_HEALTH = {}   # tag -> {"ok":bool,"latency_ms":int,"ts":"HH:MM:SS","model":str,"error":str}
@@ -314,7 +314,7 @@ def _health_probe_once():
 
 def _health_probe_loop():
     try:
-        interval = int(_cfg("LLM_HEALTH_INTERVAL", default="900"))
+        interval = int(_cfg("LLM_HEALTH_INTERVAL", default="14400"))
     except ValueError:
         interval = 180
     if interval <= 0:
@@ -683,7 +683,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "last_route_errors": list(_ROUTE_ERRORS),
                 # 每个通道的主动探活结果（ok / 延迟 / 探测时间 / 失败原因）
                 "provider_health": {k or "main": v for k, v in _PROVIDER_HEALTH.items()},
-                "health_interval_sec": int(_cfg("LLM_HEALTH_INTERVAL", default="900") or 900),
+                "health_interval_sec": int(_cfg("LLM_HEALTH_INTERVAL", default="14400") or 14400),
             })
             return
         if self.path.startswith("/api/admin/clear-dead"):
@@ -897,7 +897,7 @@ if __name__ == "__main__":
     print("[bid-checker proxy] 注意：监听 0.0.0.0 后，任何能访问该端口的人都能调用你的 API Key，务必用安全组限制来源 IP")
     # v3.3.0：后台主动探活（通道会时不时断开/降级，不能等用户请求撞上才发现）
     threading.Thread(target=_health_probe_loop, daemon=True).start()
-    print(f"[bid-checker proxy] 主动探活={_cfg('LLM_HEALTH_INTERVAL', default='900')}s/轮 目标={len(_provider_probe_targets())}个provider")
+    print(f"[bid-checker proxy] 主动探活={_cfg('LLM_HEALTH_INTERVAL', default='14400')}s/轮 目标={len(_provider_probe_targets())}个provider")
     with ReusableTCPServer(("0.0.0.0", PORT), Handler) as httpd:
         try:
             httpd.serve_forever()
