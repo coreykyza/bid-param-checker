@@ -1,4 +1,4 @@
-# bid-param-checker v3.3.6 后端更新：server.py + .env 增加商汤内部通道（sn）
+# bid-param-checker v3.3.7 后端更新：server.py + .env 增加商汤内部通道（sn）
 #
 # 用途：v3.3.5 让 sn 与火山同属"主档"，在 .env 里写在池首位就真的排第一
 #   （旧版 fast 策略会把所有带 tag 的条目重排到火山之后，写第一位会失效）。
@@ -9,7 +9,7 @@
 #   .Content 是 byte[]，iex 会报「无法将 System.Byte[] 转换为 System.String」。
 #   正确姿势：先落盘再执行，并把 key 作为参数传进去（key 不写在这份脚本里，避免公开泄露）：
 #     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-#     iwr 'https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.3.6/tools/update-server-sn.ps1' -OutFile $env:TEMP\upd_sn.ps1 -UseBasicParsing
+#     iwr 'https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.3.7/tools/update-server-sn.ps1' -OutFile $env:TEMP\upd_sn.ps1 -UseBasicParsing
 #     powershell -ExecutionPolicy Bypass -File $env:TEMP\upd_sn.ps1 -SnKey 'sk-你的商汤key'
 #
 # 【TLS 说明】Windows PowerShell 5.1 默认只协商 TLS 1.0，访问 jsDelivr 会报
@@ -21,7 +21,7 @@
 param(
   [Parameter(Mandatory = $false)][string]$SnKey = '',
   [string]$SnBase = 'https://token.sensenova.cn/v1',
-  [string]$Tag = 'v3.3.6'
+  [string]$Tag = 'v3.3.7'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -119,7 +119,7 @@ if (-not $ok -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
 if (-not $ok) {
   throw @'
 所有下载源均失败。手动方案（在服务器上执行，任选一条能通的）：
-  1) 浏览器打开 https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.3.6/server.py
+  1) 浏览器打开 https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.3.7/server.py
      全选复制 → 保存为 C:\bidcheck\server.py（UTF-8）
   2) 或先在本机下载再传上去
 然后手动在 C:\bidcheck\.env 末尾追加：
@@ -195,8 +195,11 @@ $block = @(
   'LLM_SN_QUEUE_WAIT=2'
 )
 $lines += $block
-Set-Content -Path $envFile -Value $lines -Encoding UTF8
-Write-Host ('  .env 已写入（' + $lines.Count + ' 行）')
+# 无 BOM 写入：PS 5.1 的 `Set-Content -Encoding UTF8` 会加 BOM，普通 utf-8 读会让首行 key 变成
+# "\ufeffLLM_XXX" 而失效。server.py 虽已改用 utf-8-sig 兼容，这里仍按无 BOM 写，双重保险。
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+[IO.File]::WriteAllLines($envFile, [string[]]$lines, $utf8NoBom)
+Write-Host ('  .env 已写入（' + $lines.Count + ' 行，无 BOM）')
 
 # ---- [4/5] 停旧进程 ----
 Write-Host '[4/5] 停止旧 python 进程 ...'

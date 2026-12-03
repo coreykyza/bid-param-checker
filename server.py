@@ -99,7 +99,10 @@ def load_dotenv(path):
     env = {}
     if not path.exists():
         return env
-    for line in path.read_text(encoding="utf-8").splitlines():
+    # utf-8-sig：Windows 上 PowerShell 的 `Set-Content -Encoding UTF8` 会写 BOM，
+    # 用普通 utf-8 读会让首行 key 变成 "\ufeffLLM_XXX"，那行配置直接失效（且无任何报错）。
+    # utf-8-sig 会自动吃掉 BOM，对无 BOM 的文件行为完全一致。
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue

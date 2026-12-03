@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.3.7] - 2026-12-03 · 修 .env 的 BOM 隐患（PowerShell 写文件会带 BOM）
+
+排查 v3.3.6 部署脚本时发现的连带问题：Windows PowerShell 5.1 的
+`Set-Content -Encoding UTF8` **会写入 BOM**，而 `load_dotenv` 用的是普通 `utf-8` 解码，
+读到的首行 key 会变成 `"\ufeffLLM_XXX"` —— 那条配置静默失效，**不报任何错**。
+
+两处都修：
+
+- `server.py` `load_dotenv`：`encoding="utf-8"` → `"utf-8-sig"`。自动吃掉 BOM，
+  对无 BOM 的文件行为完全一致（已用带 BOM / 无 BOM 两份 .env 实测：都是 44 个键、首键均为 `LLM_PROVIDER`）。
+- 部署脚本：改用 `[IO.File]::WriteAllLines($envFile, $lines, UTF8Encoding($false))` 无 BOM 写入，双重保险。
+
+验证：材料一 14/7（33.3s），池首位仍为 `sn:sensenova-6.8-flash-lite`。
+
 ## [3.3.6] - 2026-12-03 · sn 只保留 flash-lite + 修部署脚本 TLS 下载失败
 
 用户在 ECS 上执行部署命令时失败：
