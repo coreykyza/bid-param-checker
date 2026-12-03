@@ -1,4 +1,4 @@
-# bid-param-checker v3.4.1 后端更新：server.py + .env 增加商汤内部通道（sn）
+﻿# bid-param-checker v3.4.2 后端更新：server.py + .env 增加商汤内部通道（sn）
 #
 # 用途：v3.3.5 让 sn 与火山同属"主档"，在 .env 里写在池首位就真的排第一
 #   （旧版 fast 策略会把所有带 tag 的条目重排到火山之后，写第一位会失效）。
@@ -9,7 +9,7 @@
 #   .Content 是 byte[]，iex 会报「无法将 System.Byte[] 转换为 System.String」。
 #   正确姿势：先落盘再执行，并把 key 作为参数传进去（key 不写在这份脚本里，避免公开泄露）：
 #     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-#     iwr 'https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.4.1/tools/update-server-sn.ps1' -OutFile $env:TEMP\upd_sn.ps1 -UseBasicParsing
+#     iwr 'https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.4.2/tools/update-server-sn.ps1' -OutFile $env:TEMP\upd_sn.ps1 -UseBasicParsing
 #     powershell -ExecutionPolicy Bypass -File $env:TEMP\upd_sn.ps1 -SnKey 'sk-你的商汤key'
 #
 # 【TLS 说明】Windows PowerShell 5.1 默认只协商 TLS 1.0，访问 jsDelivr 会报
@@ -21,7 +21,7 @@
 param(
   [Parameter(Mandatory = $false)][string]$SnKey = '',
   [string]$SnBase = 'https://token.sensenova.cn/v1',
-  [string]$Tag = 'v3.4.1'
+  [string]$Tag = 'v3.4.2'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -83,7 +83,7 @@ function Test-ServerPy([string]$file) {
   if ($len -lt 20000) { Write-Host ("  校验失败（仅 {0} 字节，不是完整源码）" -f $len); return $false }
   $txt = Get-Content $file -Raw -Encoding UTF8
   # 校验 v3.3.5+ 特征：sn 主档豁免 + sn 独立 tier + POST 入口
-  if ($txt -like '*!= "sn"*' -and $txt -like '*return "sn"*' -and $txt -like '*_provider_wait_pace*' -and $txt -like '*def do_POST*') {
+  if ($txt -like '*!= "sn"*' -and $txt -like '*return "sn"*' -and $txt -like '*_provider_wait_pace*' -and $txt -like '*_req_repair*' -and $txt -like '*def do_POST*') {
     Write-Host ("  OK  ({0} 字节，含 sn 主档豁免特征)" -f $len)
     return $true
   }
@@ -119,7 +119,7 @@ if (-not $ok -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
 if (-not $ok) {
   throw @'
 所有下载源均失败。手动方案（在服务器上执行，任选一条能通的）：
-  1) 浏览器打开 https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.4.1/server.py
+  1) 浏览器打开 https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.4.2/server.py
      全选复制 → 保存为 C:\bidcheck\server.py（UTF-8）
   2) 或先在本机下载再传上去
 然后手动在 C:\bidcheck\.env 末尾追加：
@@ -156,6 +156,20 @@ if (-not $foundTags) {
   Write-Host '  EXTRA_TAGS 缺失，已追加一行（含 SN）'
 }
 
+# 3a2) MAX_TOKENS：8192 -> 16384。sn 开 thinking 时 reasoning 能烧到 5000-8192，
+#      8192 总额度下 content 被挤掉，返回截断 JSON → 前端报「返回内容为空」/未判定。
+$hasMT = $false
+for ($i = 0; $i -lt $lines.Count; $i++) {
+  if ($lines[$i] -match '^\s*LLM_MAX_TOKENS\s*=\s*(\d+)') {
+    $hasMT = $true
+    if ([int]$matches[1] -lt 16384) {
+      $lines[$i] = 'LLM_MAX_TOKENS=16384'
+      Write-Host '  MAX_TOKENS 提升到 16384（防 thinking 吃光额度）'
+    }
+  }
+}
+if (-not $hasMT) { $lines += 'LLM_MAX_TOKENS=16384' }
+
 # 3b) MODEL_POOL：剔除已有 sn: 条目 → 只插 flash-lite 到队首（2026-12-03 用户指定只用 lite）
 $foundPool = $false
 for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -182,24 +196,24 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
   }
 }
 
-# 3d) 删掉旧的 LLM_SN_* 行及其说明注释，再追加新块（幂等：注释行也要一起清，否则每次多 3 行）
-$lines = @($lines | Where-Object {
-    $_ -notmatch '^\s*LLM_SN_' -and
-    $_ -notmatch '^# ---- 商汤内部通道' -and
-    $_ -notmatch '^# thinking 只能'
-  })
-$block = @(
-  '# ---- 商汤内部通道（v3.3.5）----',
-  '# thinking 只能 enabled，写 disabled 会 400 → 故意不配 LLM_SN_THINKING（留空=不发该参数）',
-  'LLM_SN_API_KEY=' + $SnKey,
-  'LLM_SN_BASE_URL=' + $SnBase,
-  'LLM_SN_MAX_CONCURRENCY=3',
-  'LLM_SN_QUEUE_WAIT=3',
-  '# v3.4.0：限速率，不只是限并发。3 秒节拍 = 20 RPM（实测 sn 可跑满不 429）',
-  'LLM_SN_MIN_INTERVAL_SEC=3',
-  '# RPM 限流用固定短冷却，不做 60->120->240 指数累加（那会把通道封死几分钟）',
-  'LLM_SN_RPM_COOLDOWN_SEC=8'
-)
+# 3d) 精确删除旧商汤块，再在文件末尾追加新块（幂等）。
+#     旧写法有坑：若用「截断到文件末尾」，而商汤块位于 MODEL_POOL 之前，会把后面的池配置全删掉。
+#     这里用状态机：从标记行开始，只吃「注释 / 空行 / LLM_SN_*」，遇到下个分节标记(# ----)或实质配置行就停。
+$lines = @($lines | Where-Object { $_ -notmatch '^\s*LLM_SN_' })
+$kept = New-Object System.Collections.Generic.List[string]
+$inSn = $false
+foreach ($ln in $lines) {
+  $t = [string]$ln
+  if ($t -match '^#\s*-{2,}\s*商汤内部通道') { $inSn = $true; continue }
+  if ($inSn) {
+    if ($t -match '^#\s*-{2,}') { $inSn = $false }
+    elseif ($t.Trim().Length -eq 0 -or $t -match '^#') { continue }
+    else { $inSn = $false }
+  }
+  $kept.Add($t)
+}
+while ($kept.Count -gt 0 -and [string]::IsNullOrWhiteSpace($kept[$kept.Count - 1])) { $kept.RemoveAt($kept.Count - 1) }
+$lines = @($kept)
 $lines += $block
 # 无 BOM 写入：PS 5.1 的 `Set-Content -Encoding UTF8` 会加 BOM，普通 utf-8 读会让首行 key 变成
 # "\ufeffLLM_XXX" 而失效。server.py 虽已改用 utf-8-sig 兼容，这里仍按无 BOM 写，双重保险。

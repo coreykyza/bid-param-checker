@@ -1,5 +1,49 @@
 # Changelog
 
+## [3.4.2] - 2026-12-03 · 两阶段节流（首轮快跑 + 漏的补跑）+ 修 ps1 中文乱码 + 抬 max_tokens
+
+用户反馈两点：① 部署脚本执行报一堆 `意外的标记 "}"`；② 170s 太慢，希望"第一轮按原逻辑跑，核验时发现未返回的再补跑"。
+
+**① ps1 报错的真因是编码，不是语法。**
+`tools/update-server-sn.ps1` 存的是**无 BOM 的 UTF-8**，而 Windows PowerShell 5.1 对无 BOM 的 .ps1 按系统 ANSI（GBK）解码，
+中文注释全变乱码字节 → 引号配对错乱 → 从第 16 行起整篇 ParseError。已改为 **UTF-8 with BOM**。
+（注意：`.env` 仍必须写无 BOM，两者要求相反，别搞混。）
+
+**② 两阶段节流**（正是用户提的思路）：
+- 首轮 `repair=0`：用 `LLM_<TAG>_FAST_INTERVAL_SEC`（sn 设 1.2s），满速跑完，不排队等慢节拍
+- 补跑轮 / 重试轮 `repair=1`：用 `LLM_<TAG>_MIN_INTERVAL_SEC`（sn 3s = 20 RPM），只处理漏掉的少量条目
+- 前端补漏并发从 CONC 降到 `min(CONC,2)`，核验请求也走稳节拍
+- 前端默认并发 6 → 8
+实现：`server.py` 用 `threading.local` 存请求级 repair 标记，`_provider_pace()` 按标记选节拍，不改全局状态。
+
+**③ max_tokens 8192 → 16384。**
+sn 开 thinking 时 reasoning 实测烧 2435~8192 tokens，8192 总额度下 content 被挤掉，
+返回被截断的 JSON → 前端报「返回内容为空」→ 落成未判定。这一步直接消掉了补跑轮里的 BADJSON。
+
+### 实测数据（真实 27 行材料，18 片）
+
+| 配置 | 耗时 | 结果 |
+|---|---|---|
+| v3.4.0 全稳节拍（并发 6） | 171.3s | 0 未判定 |
+| 本轮首轮（并发 6，1.2s 节拍） | 140.5s | 18/18 成功，无需补跑 |
+| 本轮首轮（并发 9） | 23.6s | 18/18 成功 |
+| 本轮首轮（并发 12） | **16.5s** | 18/18 成功 |
+
+并发 9+ 时大部分请求溢出到 `pay:deepseek-flash`（单请求 2-3s），这就是速度断层的原因。
+**但 pay 余额仅 ¥9.81**，所以默认并发压在 8，不主动把流量推给付费通道。
+
+### ⚠️ 关于 sn 的两个实测结论（写下来免得再踩）
+
+1. **thinking 可以关，但绝对不能关。** `thinking:{type:"disabled"}` 在 `sensenova-6.8-flash-lite` 上可用
+   （此前"只能 enabled"是 `glm-5.3` 单个模型的限制，被误当成整个 API 的限制）。关了确实快 20 倍（89s → 4s），
+   但长材料判定质量**崩塌**：同一份真实材料，开思考 8 条判 5 matched/3 not matched（合理），
+   关思考判成 7 条 unmatched（明显错误）。所以 `.env` 继续不配 `LLM_SN_THINKING`。
+2. **思考预算参数不可控。** `reasoning_effort=low` 不减少 reasoning（2570 vs 2435）且改变 5 处判定；
+   `thinking.budget_tokens=2048` 反而跑飞（reasoning 打满 8192、completion 8192、content 为空）。
+   这条路别再试。
+3. **同一材料两次跑，判定有 5-6 条会变**（positive 15→10、negative 5→8）。sn 的 thinking 行为本身在波动，
+   这是质量隐患，已在待办里记着。
+
 ## [3.4.0] - 2026-12-03 · 修「批量核验大量未判定」（限流把分片打死）
 
 用户用真实材料（27 行 / 238 条 / 56 条需 AI → 18 片）跑出「很多条目提示 AI 未返回判定」。

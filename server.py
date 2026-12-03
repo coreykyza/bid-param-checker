@@ -402,13 +402,34 @@ def _provider_try_acquire(tag):
 _PROVIDER_PACE = {}
 _PACE_LOCK = threading.Lock()
 
+# v3.4.2：请求级节拍模式（threading.local，同一请求在同一线程内跑完整条池逻辑）。
+#   第一轮「快跑」：repair=False → 用 LLM_<TAG>_FAST_INTERVAL_SEC（乐观，宁可部分失败）
+#   补跑轮「稳跑」：repair=True  → 用 LLM_<TAG>_MIN_INTERVAL_SEC（慢但几乎不 429）
+# 目的：不再让全部请求排同一个慢节拍。第一轮按原逻辑满速跑，只把漏掉的条目拿回来重跑，
+#      总时长 ≈ 第一轮满速 + 少量补跑，而不是「片数 × 3 秒」。
+_REQ = threading.local()
+
+
+def _req_repair():
+    return bool(getattr(_REQ, "repair", False))
+
 
 def _provider_pace(tag):
-    """按 LLM_<TAG>_MIN_INTERVAL_SEC 限制该 provider 的最小调用间隔（0=不限）。"""
+    """最小调用间隔（秒，0=不限）。快跑模式取 FAST_INTERVAL，未配置时回退到 MIN 的 40%。"""
     try:
-        return max(0.0, float(_cfg(f"LLM_{tag.upper()}_MIN_INTERVAL_SEC", default="0") or 0))
+        min_iv = max(0.0, float(_cfg(f"LLM_{tag.upper()}_MIN_INTERVAL_SEC", default="0") or 0))
     except ValueError:
-        return 0.0
+        min_iv = 0.0
+    if _req_repair():
+        return min_iv
+    raw = _cfg(f"LLM_{tag.upper()}_FAST_INTERVAL_SEC", default="")
+    if raw not in (None, ""):
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    # 没显式配快跑节拍：按稳跑节拍的 40% 走（3s → 1.2s），比稳跑快但仍有基本节奏
+    return round(min_iv * 0.4, 2) if min_iv > 0 else 0.0
 
 
 def _provider_wait_pace(tag):
@@ -810,6 +831,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             role = data.get("role") or ""
             pool_mode = data.get("poolMode") or "gpt"
+            # v3.4.2：前端分两轮打 —— 第一轮 repair=0 满速跑，补跑轮 repair=1 慢节拍保成功率
+            _REQ.repair = bool(data.get("repair"))
         except Exception as e:
             self._json(400, {"error": "BAD_REQUEST", "message": str(e)})
             return

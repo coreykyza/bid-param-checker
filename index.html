@@ -145,7 +145,7 @@ details pre{background:#0f172a;color:#cbd5e1;padding:14px;border-radius:8px;over
           <div class="opt-row"><span>判定模型</span><select id="modelMode" style="width:150px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;background:#fff"><option value="cn">（快）国内模型</option><option value="gpt">（慢但准）gpt</option></select></div>
           <div class="opt-row"><span>单次核验行数上限</span><input type="number" id="maxRows" value="100" min="1" max="500"></div>
           <div class="opt-row" style="display:none"><span>每批发送行数</span><input type="number" id="batchSize" value="5" min="1" max="50"></div>
-          <div class="opt-row" style="display:none"><span>并发请求数</span><input type="number" id="concurrency" value="6" min="1" max="10"></div>
+          <div class="opt-row" style="display:none"><span>并发请求数</span><input type="number" id="concurrency" value="8" min="1" max="12"></div>
           <div class="opt-row" style="display:none;margin-bottom:0"><span>代理地址</span><input type="text" id="proxyUrl" value="http://127.0.0.1:8765" style="width:150px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px"></div>
         </div>
 
@@ -1150,13 +1150,16 @@ function poolMode(){
 (async()=>{
   try{ const el=$('modelMode'); if(el){ el.value = poolMode(); el.addEventListener('change',()=>localStorage.setItem('modelMode', el.value)); } }catch(e){}
 })();
-async function aiGradeBatch(pairs,attempt=1){
+async function aiGradeBatch(pairs,attempt=1,repair=false){
   const url=$('proxyUrl').value.replace(/\/$/,'')+'/api/grade';
   const ctl=new AbortController(); const tid=setTimeout(()=>ctl.abort(),120000);
+  // v3.4.2：第一轮 repair=false 让服务端用"快节拍"跑（乐观，宁可部分失败）；
+  // 补跑轮 / 重试轮 repair=true 换"稳节拍"，几乎不 429。避免全部请求排同一个慢队。
+  const isRepair = repair || attempt > 1;
   try{
     const r=await fetch(url,{
       method:'POST',headers:accessHeaders(),signal:ctl.signal,
-      body:JSON.stringify({poolMode:poolMode(),messages:[
+      body:JSON.stringify({poolMode:poolMode(),repair:isRepair?1:0,messages:[
         {role:'system',content:SYSTEM_PROMPT},
         {role:'user',content:buildUserPayload(pairs)},
       ]})
@@ -1181,7 +1184,7 @@ async function aiGradeBatch(pairs,attempt=1){
       const msg = String(err.name||'') + ' ' + String(err.message||'');
       const wait = /429|rate|limit|限流|繁忙|timeout|超时/i.test(msg) ? 6000*attempt : 1200*attempt;
       await sleep(Math.min(wait, 25000));
-      return aiGradeBatch(pairs,attempt+1);
+      return aiGradeBatch(pairs,attempt+1,true);   // 重试一律转稳节拍
     }
     throw err;
   }
@@ -1210,7 +1213,7 @@ async function aiVerifyBatch(pairs,attempt=1){
   try{
     const r=await fetch(url,{
       method:'POST',headers:accessHeaders(),signal:ctl.signal,
-      body:JSON.stringify({role:'verify',messages:[
+      body:JSON.stringify({role:'verify',repair:1,messages:[
         {role:'system',content:VERIFY_PROMPT},
         {role:'user',content:buildVerifyPayload(pairs)},
       ]})
@@ -1273,7 +1276,7 @@ $('btnVerify').addEventListener('click',async()=>{
         这些条目根本不需要 AI —— 实测全量 246 条中 64% 可本地判定。
      2) 只把剩下的 pending 条目收集起来，按片并发发请求。
      3) 结果合并后重跑装配（本地规则会再覆盖一次，保证一致性）。*/
-  const CONC = Math.max(1, parseInt($('concurrency')?.value) || 6);
+  const CONC = Math.max(1, parseInt($('concurrency')?.value) || 8);
   const SHARD = 8;
 
   // 阶段一：本地预判（同步，毫秒级）
@@ -1362,9 +1365,11 @@ $('btnVerify').addEventListener('click',async()=>{
   const vTotal = verifyTargets.reduce((s, m) => s + m.idxs.length, 0);
   pmsg.textContent = `补漏 ${mTotal} 条 + AI 核验 ${vTotal} 条并行中…`;
 
-  const pGrade = missing.length ? runPool(missing, CONC, async (m) => {
+  // v3.4.2：补漏轮一律走稳节拍（repair=1）+ 低并发，只处理第一轮漏掉的少量条目
+  const CONC_FIX = Math.max(1, Math.min(CONC, 2));
+  const pGrade = missing.length ? runPool(missing, CONC_FIX, async (m) => {
     try {
-      const arr = await aiGradeBatch([{ ...m.p, onlyItems: m.idxs }]);
+      const arr = await aiGradeBatch([{ ...m.p, onlyItems: m.idxs }], 1, true);
       for (const r of arr) {
         const rowNo = Number(r.row);
         if (!gradedMap.has(rowNo)) gradedMap.set(rowNo, { row: rowNo, items: [] });
@@ -1444,7 +1449,7 @@ $('btnVerify').addEventListener('click',async()=>{
       pmsg.textContent = `限流重试中…（${stillPending.length} 条 / ${byRow.size} 行，串行）`;
       for (const job of byRow.values()) {
         try {
-          const arr = await aiGradeBatch([{ ...job.p, onlyItems: job.idxs }]);
+          const arr = await aiGradeBatch([{ ...job.p, onlyItems: job.idxs }], 1, true);
           for (const r of arr) {
             const rowNo = Number(r.row);
             if (!gradedMap.has(rowNo)) gradedMap.set(rowNo, { row: rowNo, items: [] });
