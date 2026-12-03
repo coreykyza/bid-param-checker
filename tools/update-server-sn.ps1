@@ -1,4 +1,4 @@
-# bid-param-checker v3.3.7 后端更新：server.py + .env 增加商汤内部通道（sn）
+# bid-param-checker v3.4.1 后端更新：server.py + .env 增加商汤内部通道（sn）
 #
 # 用途：v3.3.5 让 sn 与火山同属"主档"，在 .env 里写在池首位就真的排第一
 #   （旧版 fast 策略会把所有带 tag 的条目重排到火山之后，写第一位会失效）。
@@ -9,7 +9,7 @@
 #   .Content 是 byte[]，iex 会报「无法将 System.Byte[] 转换为 System.String」。
 #   正确姿势：先落盘再执行，并把 key 作为参数传进去（key 不写在这份脚本里，避免公开泄露）：
 #     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-#     iwr 'https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.3.7/tools/update-server-sn.ps1' -OutFile $env:TEMP\upd_sn.ps1 -UseBasicParsing
+#     iwr 'https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.4.1/tools/update-server-sn.ps1' -OutFile $env:TEMP\upd_sn.ps1 -UseBasicParsing
 #     powershell -ExecutionPolicy Bypass -File $env:TEMP\upd_sn.ps1 -SnKey 'sk-你的商汤key'
 #
 # 【TLS 说明】Windows PowerShell 5.1 默认只协商 TLS 1.0，访问 jsDelivr 会报
@@ -21,7 +21,7 @@
 param(
   [Parameter(Mandatory = $false)][string]$SnKey = '',
   [string]$SnBase = 'https://token.sensenova.cn/v1',
-  [string]$Tag = 'v3.3.7'
+  [string]$Tag = 'v3.4.1'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -83,7 +83,7 @@ function Test-ServerPy([string]$file) {
   if ($len -lt 20000) { Write-Host ("  校验失败（仅 {0} 字节，不是完整源码）" -f $len); return $false }
   $txt = Get-Content $file -Raw -Encoding UTF8
   # 校验 v3.3.5+ 特征：sn 主档豁免 + sn 独立 tier + POST 入口
-  if ($txt -like '*!= "sn"*' -and $txt -like '*return "sn"*' -and $txt -like '*def do_POST*') {
+  if ($txt -like '*!= "sn"*' -and $txt -like '*return "sn"*' -and $txt -like '*_provider_wait_pace*' -and $txt -like '*def do_POST*') {
     Write-Host ("  OK  ({0} 字节，含 sn 主档豁免特征)" -f $len)
     return $true
   }
@@ -119,7 +119,7 @@ if (-not $ok -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
 if (-not $ok) {
   throw @'
 所有下载源均失败。手动方案（在服务器上执行，任选一条能通的）：
-  1) 浏览器打开 https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.3.7/server.py
+  1) 浏览器打开 https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.4.1/server.py
      全选复制 → 保存为 C:\bidcheck\server.py（UTF-8）
   2) 或先在本机下载再传上去
 然后手动在 C:\bidcheck\.env 末尾追加：
@@ -127,8 +127,10 @@ if (-not $ok) {
   LLM_MODEL_POOL 首位插入 sn:sensenova-6.8-flash-lite
   LLM_SN_API_KEY=<你的key>
   LLM_SN_BASE_URL=https://token.sensenova.cn/v1
-  LLM_SN_MAX_CONCURRENCY=2
-  LLM_SN_QUEUE_WAIT=2
+  LLM_SN_MAX_CONCURRENCY=3
+  LLM_SN_QUEUE_WAIT=3
+  LLM_SN_MIN_INTERVAL_SEC=3
+  LLM_SN_RPM_COOLDOWN_SEC=8
 最后重启：C:\Program Files\Python312\python.exe server.py
 '@
 }
@@ -191,8 +193,12 @@ $block = @(
   '# thinking 只能 enabled，写 disabled 会 400 → 故意不配 LLM_SN_THINKING（留空=不发该参数）',
   'LLM_SN_API_KEY=' + $SnKey,
   'LLM_SN_BASE_URL=' + $SnBase,
-  'LLM_SN_MAX_CONCURRENCY=2',
-  'LLM_SN_QUEUE_WAIT=2'
+  'LLM_SN_MAX_CONCURRENCY=3',
+  'LLM_SN_QUEUE_WAIT=3',
+  '# v3.4.0：限速率，不只是限并发。3 秒节拍 = 20 RPM（实测 sn 可跑满不 429）',
+  'LLM_SN_MIN_INTERVAL_SEC=3',
+  '# RPM 限流用固定短冷却，不做 60->120->240 指数累加（那会把通道封死几分钟）',
+  'LLM_SN_RPM_COOLDOWN_SEC=8'
 )
 $lines += $block
 # 无 BOM 写入：PS 5.1 的 `Set-Content -Encoding UTF8` 会加 BOM，普通 utf-8 读会让首行 key 变成
