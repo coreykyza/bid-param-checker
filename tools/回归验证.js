@@ -196,6 +196,32 @@ console.log(`核验池：${VERIFY_MODELS.join(' → ')} | thinking=${THINKING ||
 //   → 一旦撞到 concurrency_limit，本轮【跳过该 provider 的剩余全部模型】，
 //     直接落到后面的国内模型，避免每个 tf 模型各白等 30s（最坏 90s）。
 async function callWithFallback(pool, body) {
+  // v3.5.0：VIA_PROXY=1 时整条链路改走本地/线上代理（server.py），
+  // 这样回归测的就是「线上真实的那套路由 + 节流 + 重试」，而不是脚本自己那套简化版。
+  // 用法：VIA_PROXY=http://127.0.0.1:8765 node tools/回归验证.js rows.json out.json
+  const PROXY = process.env.VIA_PROXY || '';
+  if (PROXY) {
+    const resp = await fetch(PROXY.replace(/\/$/, '') + '/api/grade', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        poolMode: process.env.POOL_MODE || 'cn',
+        repair: process.env.REPAIR === '1' ? 1 : 0,
+        deep: process.env.DEEP === '1' ? 1 : 0,
+        messages: body.messages,
+      }),
+      signal: AbortSignal.timeout(300000)
+    });
+    if (!resp.ok) throw new Error('proxy HTTP ' + resp.status + ' ' + (await resp.text()).slice(0, 200));
+    const data = await resp.json();
+    const u = data.usage || {};
+    if (process.env.TRACE_USAGE === '1') {
+      console.log(`\n  [usage] prompt=${u.prompt_tokens} cached=${u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens} completion=${u.completion_tokens}`);
+    }
+    const c = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    if (!c || !String(c).trim()) throw new Error('EMPTY_CONTENT via proxy');
+    return c;
+  }
   let dead = loadDead();
   let candidates = pool.filter(m => !dead[m]);
   if (!candidates.length) { fs.writeFileSync(DEAD_FILE, '{}'); candidates = [...pool]; }
@@ -237,7 +263,11 @@ async function callWithFallback(pool, body) {
         if (!resp.ok) {
           const detail = (await resp.text()).slice(0, 300);
           const low = detail.toLowerCase();
-          const quotaGone = /quota|insufficient|balance|exhausted|expired|out of credit|no credit|额度|余额|欠费|用尽|已用完|setlimitexceeded|set usage limit|has been paused/i.test(low);
+          // 商汤把速率限流的 type 写成 quota_exceeded_error（body 含 "quota"），
+          // 若先判额度会把 rps exhausted 误判成"额度耗尽"直接拉黑。先识别桶。
+          const isRate = resp.status === 429 && (
+            /rps exhausted|rpm exhausted|rate_limit|rate limit|too many requests|tpm|429001|限流/i.test(low));
+          const quotaGone = !isRate && /quota|insufficient|balance|exhausted|expired|out of credit|no credit|额度|余额|欠费|用尽|已用完|setlimitexceeded|set usage limit|has been paused/i.test(low);
           if (resp.status === 429 && !quotaGone) {
             // 纯并发限流：本轮跳过，不拉黑（对齐 server.py v3.2.3）
             if (/concurrency_limit|concurrency limit/i.test(low)) {
@@ -292,7 +322,7 @@ async function grade(rows) {
       return {
         row: r.row,
         招标条目: use.map((it, k) => ({ n: k + 1, seq: it.seqRaw, text: it.text })),
-        招标要求: aForThis,
+        // v3.5.0：不再重复发整段 A 列原文（= 招标条目 的拼接），与 index.html 保持一致
         投标响应: r.b,
         本片条目数: use.length,
         本行总条目数: all.length
@@ -342,6 +372,21 @@ async function verify(rows) {
       { role: 'user', content: JSON.stringify(payload) }
     ]
   };
+  // VIA_PROXY 时核验也走代理（role=verify），保证测的是线上同一条链路
+  const PROXY = process.env.VIA_PROXY || '';
+  if (PROXY) {
+    const resp = await fetch(PROXY.replace(/\/$/, '') + '/api/grade', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: 'verify', repair: 1, messages: body.messages }),
+      signal: AbortSignal.timeout(300000)
+    });
+    if (!resp.ok) throw new Error('proxy verify HTTP ' + resp.status);
+    const data = await resp.json();
+    const c = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    if (!c) throw new Error('EMPTY_CONTENT verify via proxy');
+    return JSON.parse(String(c).replace(/```json/g, '').replace(/```/g, '').trim()).results || [];
+  }
   const content = await callWithFallback(VERIFY_MODELS, body);
   const clean = content.replace(/```json/g, '').replace(/```/g, '').trim();
   return JSON.parse(clean).results || [];
@@ -351,7 +396,7 @@ async function verify(rows) {
 (async () => {
   const rows = JSON.parse(fs.readFileSync(rowsFile, 'utf8'));
   const CONC = parseInt(process.env.CONC || '4', 10);
-  const SHARD = 8;
+  const SHARD = parseInt(process.env.SHARD || '8', 10);
   console.log(`共 ${rows.length} 行待核验，并发 ${CONC}`);
 
   const t0 = Date.now();
@@ -362,18 +407,38 @@ async function verify(rows) {
   const totalItems = pre.reduce((s, r) => s + r.items.length, 0);
   console.log(`本地预判：${localDecided}/${totalItems} 条可直接判定（${Math.round(localDecided / totalItems * 100)}%）`);
 
-  // 收集 pending 并按片切分
-  const jobs = [];
+  // 收集 pending，先按行聚合
+  // 默认 auto：与 index.html 一致，把行合并到「请求数 ≈ 并发数」，一波跑完
+  const ROWBATCH = process.env.ROWBATCH === '1' ? 0
+    : (process.env.ROWBATCH ? Math.max(1, parseInt(process.env.ROWBATCH, 10)) : 0);
+  const perRow = [];
   let pendingCount = 0;
   for (const { p, items } of pre) {
     const idxs = [];
     items.forEach((it, i) => { if (it.status === 'pending') idxs.push(i); });
+    if (!idxs.length) continue;
     pendingCount += idxs.length;
-    for (let s = 0; s < idxs.length; s += SHARD) {
-      jobs.push({ ...p, onlyItems: idxs.slice(s, s + SHARD) });
+    perRow.push({ p, idxs });
+  }
+  // 组装请求：ROWBATCH>1 = 多行合并成一个请求（少请求数=少撞限流）；否则按行内分片
+  const jobs = [];
+  const perReq = ROWBATCH > 0 ? ROWBATCH : Math.max(1, Math.ceil(perRow.length / Math.max(1, CONC)));
+  if (ROWBATCH !== 1) {
+    // 与前端一致：按行合并 + 单请求正文字数上限
+    let cur = [], curChars = 0;
+    for (const r of perRow) {
+      const len = ((r.p.a || '').length) + ((r.p.b || '').length);
+      if (cur.length && (cur.length >= perReq || curChars + len > 6000)) { jobs.push(cur); cur = []; curChars = 0; }
+      cur.push(r); curChars += len;
+    }
+    if (cur.length) jobs.push(cur);
+  } else {
+    for (const { p, idxs } of perRow) {
+      for (let s = 0; s < idxs.length; s += SHARD) jobs.push([{ p, idxs: idxs.slice(s, s + SHARD) }]);
     }
   }
-  console.log(`需 AI：${pendingCount} 条 → ${jobs.length} 片`);
+  const shardCount = jobs.reduce((s, j) => s + j.length, 0);
+  console.log(`需 AI：${pendingCount} 条（${perRow.length} 行）→ ${jobs.length} 个请求 / ${shardCount} 片`);
 
   // 阶段二：并发发送
   const gradedMap = new Map();
@@ -382,17 +447,21 @@ async function verify(rows) {
     while (cursor < jobs.length) {
       const idx = cursor++;
       const job = jobs[idx];
+      const idxOf = new Map(job.map(r => [r.p.row, r.idxs]));
       try {
-        const arr = await grade([job]);
+        const arr = await grade(job.map(r => ({ ...r.p, onlyItems: r.idxs })));
         for (const r of arr) {
           if (!r) continue;
           const rowNo = Number(r.row);
           if (!gradedMap.has(rowNo)) gradedMap.set(rowNo, { row: rowNo, items: [] });
           const list = Array.isArray(r.items) ? r.items : [];
+          const idxs = idxOf.get(rowNo) || [];
           list.forEach((item, k) => {
-            if (job.onlyItems && job.onlyItems.length) {
-              const g = job.onlyItems[k];
-              item.n = (g != null ? g : job.onlyItems[0] + k) + 1;
+            if (idxs.length) {
+              // 优先用模型自己报的 n（片内序号），否则用下标
+              const no = Number(item.n);
+              const g = (Number.isFinite(no) && no >= 1 && no <= idxs.length) ? idxs[no - 1] : idxs[k];
+              item.n = (g != null ? g : idxs[0] + k) + 1;
             }
             gradedMap.get(rowNo).items.push(item);
           });
@@ -405,6 +474,8 @@ async function verify(rows) {
   let cursor = 0;
   await Promise.all(Array.from({ length: Math.min(CONC, jobs.length || 1) }, worker));
   if (jobs.length) process.stdout.write('\n');
+  const tGrade = Date.now();
+  console.log(`判定阶段耗时 ${((tGrade - t0) / 1000).toFixed(1)}s`);
 
   // 阶段三：装配
   const assembled = pre.map(({ p }) => {
@@ -460,7 +531,7 @@ async function verify(rows) {
     a.items.forEach((it, i) => { if (it.status === 'negative' || it.status === 'positive') idxs.push(i); });
     if (idxs.length) verifyTargets.push({ ...a, idxs });
   });
-  if (verifyTargets.length) {
+  if (verifyTargets.length && process.env.SKIP_VERIFY !== '1') {
     const vTotal = verifyTargets.reduce((s, m) => s + m.idxs.length, 0);
     console.log(`AI 核验：${vTotal} 条（${verifyTargets.length} 行），模型 ${VERIFY_MODEL}`);
     let vCursor = 0, vDone = 0, vDown = 0;

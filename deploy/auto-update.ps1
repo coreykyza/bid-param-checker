@@ -86,6 +86,7 @@ if (-not $best) {
   for ($p = 0; $p -le 20; $p++) { $refs.Add("v3.2.$p") }
   for ($p = 0; $p -le 6;  $p++) { $refs.Add("v3.3.$p") }
   for ($p = 0; $p -le 6;  $p++) { $refs.Add("v3.4.$p") }
+  for ($p = 0; $p -le 6;  $p++) { $refs.Add("v3.5.$p") }
   $t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   foreach ($m in $mirrors) {
     try {

@@ -121,7 +121,7 @@ details pre{background:#0f172a;color:#cbd5e1;padding:14px;border-radius:8px;over
 <div class="wrap">
   <header>
     <div>
-      <h1>🔍 招投标参数对照工具 <span class="badge">v3.3.1</span></h1>
+      <h1>🔍 招投标参数对照工具 <span class="badge">v3.5.0</span></h1>
       <div class="sub">上传 Excel → AI 逐行比对招标要求（A列）与投标响应（B列）→ C列输出结论并标红负偏离 → 导出结果</div>
     </div>
     <div id="modeTip" class="mode-tip"></div>
@@ -145,7 +145,7 @@ details pre{background:#0f172a;color:#cbd5e1;padding:14px;border-radius:8px;over
           <div class="opt-row"><span>判定模型</span><select id="modelMode" style="width:150px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;background:#fff"><option value="cn">（快）国内模型</option><option value="gpt">（慢但准）gpt</option></select></div>
           <div class="opt-row"><span>单次核验行数上限</span><input type="number" id="maxRows" value="100" min="1" max="500"></div>
           <div class="opt-row" style="display:none"><span>每批发送行数</span><input type="number" id="batchSize" value="5" min="1" max="50"></div>
-          <div class="opt-row" style="display:none"><span>并发请求数</span><input type="number" id="concurrency" value="8" min="1" max="12"></div>
+          <div class="opt-row" style="display:none"><span>并发请求数</span><input type="number" id="concurrency" value="5" min="1" max="12"></div>
           <div class="opt-row" style="display:none;margin-bottom:0"><span>代理地址</span><input type="text" id="proxyUrl" value="http://127.0.0.1:8765" style="width:150px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px"></div>
         </div>
 
@@ -998,7 +998,7 @@ function demoGrade(pairs){
 }
 
 /* ========================= 真实 AI 比对 ========================= */
-const SYSTEM_PROMPT=`你是招投标文件对照专家。逐条比对招标要求(A列)与投标响应(B列)，对【每一条】招标要求给出判定状态。
+const SYSTEM_PROMPT=`你是招投标文件对照专家。逐条比对招标要求(A列，已按条目拆好放在"招标条目"数组里)与投标响应(B列)，对【每一条】招标要求给出判定状态。
 
 ## 核心任务
 输入的每一行，其 A 列会被拆成若干【条目】。你必须对【每一个条目】都给出状态，不允许遗漏、不允许只输出有问题的条目。
@@ -1060,7 +1060,7 @@ const SYSTEM_PROMPT=`你是招投标文件对照专家。逐条比对招标要�
   （输入里若有"本片条目数/本行总条目数"字段，说明本行条目多、已分片，只需判断本片给出的条目。）
 - status 只能是 matched / positive / negative / uncertain 四个值之一。
 - note：matched 与 positive 可留空字符串；negative 与 uncertain 必须写清原因（≤25字），uncertain 还需给 confidence（0~1，一位小数）。
-- items 数组长度必须等于该行 A 列的条目数。若你不确定某条属于哪条，也不要省略。
+- items 数组长度必须等于本次给出的"本片条目数"（分片时不是整行条目数）。若你不确定某条属于哪条，也不要省略。
 - results 顺序/数量与输入 rows 一致，row 原样返回。严禁跨行引用其他行内容。`;
 
 /* ============ v2.5 AI 核验专家：异构盲核 ============
@@ -1119,16 +1119,16 @@ function buildUserPayload(pairs){
     const use=(p.onlyItems&&p.onlyItems.length)?all.filter((_,i)=>p.onlyItems.includes(i)):all;
     // 分片时【招标要求也要裁到本片】——否则模型看到整行全文、却只给了几条，
     // 会按全文顺序返回，导致条目错位（曾出现"内存≥8GB"配上"支持图片导出"的理由）
-    const aForThis = (p.onlyItems && p.onlyItems.length)
-      ? use.map(it => `${it.seqRaw || ''}${it.text}`).join('\n')
-      : p.a;
     return {
       row:p.row,
       // n 用【片内序号】1..k：分片时若给全局序号，模型容易对不上而丢条目
       招标条目:use.map((it,k)=>({n:k+1,seq:it.seqRaw,text:it.text})),
-      招标要求:aForThis,
+      // v3.5.0：不再单独发"招标要求"整段原文 —— 它就是上面 招标条目 的拼接，
+      // 等于把 A 列正文发了两遍（实测占单请求 prompt 的 ~30% token）。
+      // token 直接计入上游的 tpm 窗口，省下来能少撞一次 429、也少一次预填充。
       投标响应:p.b,
       本片条目数:use.length,
+      // 分片时给【本片】条目数而不是整行条目数，否则模型会以为漏了要补齐
       本行总条目数:all.length
     };
   })});
@@ -1276,23 +1276,47 @@ $('btnVerify').addEventListener('click',async()=>{
         这些条目根本不需要 AI —— 实测全量 246 条中 64% 可本地判定。
      2) 只把剩下的 pending 条目收集起来，按片并发发请求。
      3) 结果合并后重跑装配（本地规则会再覆盖一次，保证一致性）。*/
-  const CONC = Math.max(1, parseInt($('concurrency')?.value) || 8);
+  // v3.5.0：默认并发 5 —— 商汤 flash-lite 实测并发上限就是 5 路（第 6 路起立刻 429
+  // rps exhausted）。再往上调不会更快，只会把分片打成失败再补跑，反而更慢。
+  const CONC = Math.max(1, parseInt($('concurrency')?.value) || 5);
   const SHARD = 8;
 
   // 阶段一：本地预判（同步，毫秒级）
   pmsg.textContent = `本地预判中…（${rows.length} 行）`;
   const pre = rows.map(p => ({ p, items: buildItemStates(p, { items: [] }) }));
 
-  // 收集需要 AI 的条目，按片切分
-  const jobs = [];
+  // 收集需要 AI 的行（每行带本行待判条目的下标）
+  const pendingRows = [];
   let pendingCount = 0;
   for (const { p, items } of pre) {
     const idxs = [];
     items.forEach((it, i) => { if (it.status === 'pending') idxs.push(i); });
+    if (!idxs.length) continue;
     pendingCount += idxs.length;
+    // 单行条目过多时先按 SHARD 拆开，避免一个请求里输出太长被截断
     for (let s = 0; s < idxs.length; s += SHARD) {
-      jobs.push({ ...p, onlyItems: idxs.slice(s, s + SHARD) });
+      pendingRows.push({ p, idxs: idxs.slice(s, s + SHARD) });
     }
+  }
+
+  /* v3.5.0：把「行」合并进同一个请求，让请求数 ≈ 并发数。
+     原来是一行一片（真实 27 行材料 = 18 个请求），而商汤 flash-lite 的并发上限就是 5 路、
+     且每分钟 token/请求数都有硬窗口：18 个请求一次性打过去必然有 1-2 个撞 429，
+     撞上的那一片要先挂 20 秒才回错，整批墙钟时间就被它一个人拖到 40-60 秒。
+     合并后 17 行只剩 6 个请求（一波跑完），实测 18.3s → 8-11s，且不再出现 429。 */
+  const jobs = [];
+  {
+    const perReq = Math.max(1, Math.ceil(pendingRows.length / Math.max(1, CONC)));
+    const MAX_CHARS_REQ = 6000;   // 单请求正文上限，超了就提前收口
+    let cur = [], curChars = 0;
+    for (const r of pendingRows) {
+      const len = (r.p.a || '').length + (r.p.b || '').length;
+      if (cur.length && (cur.length >= perReq || curChars + len > MAX_CHARS_REQ)) {
+        jobs.push(cur); cur = []; curChars = 0;
+      }
+      cur.push(r); curChars += len;
+    }
+    if (cur.length) jobs.push(cur);
   }
 
   // 阶段二：并发发送
@@ -1302,35 +1326,35 @@ $('btnVerify').addEventListener('click',async()=>{
     const total = jobs.length;
     // 注意：要用 pre（含 items），不能用 rows（原始行只有 row/a/b，没有 items）
     const localDone = pre.reduce((s, r) => s + r.items.filter(i => i.status !== 'pending').length, 0);
-    pmsg.textContent = `AI 判定中…（本地已判 ${localDone} 条，剩余 ${pendingCount} 条分 ${total} 片，并发 ${CONC}）`;
+    pmsg.textContent = `AI 判定中…（本地已判 ${localDone} 条，剩余 ${pendingCount} 条分 ${total} 个请求，并发 ${CONC}）`;
     await runPool(jobs, CONC, async (job) => {
+      const idxOf = new Map(job.map(r => [r.p.row, r.idxs]));
       try {
-        const arr = await aiGradeBatch([job]);
+        const arr = await aiGradeBatch(job.map(r => ({ ...r.p, onlyItems: r.idxs })));
         for (const r of arr) {
           if (!r) continue;
           const rowNo = Number(r.row);
           if (!gradedMap.has(rowNo)) gradedMap.set(rowNo, { row: rowNo, items: [] });
           const list = Array.isArray(r.items) ? r.items : [];
+          const idxs = idxOf.get(rowNo) || [];
           list.forEach((item, k) => {
             // 片内序号 → 全局 idx（onlyItems 是 0-based 索引，it.idx 是 1-based）
             // v3.4.0：优先用模型自己报的 n（片内第几条），其次才用数组下标。
             // 模型偶尔少返一条或乱序时，用下标会从缺口处整体错位，表现为
             // 「某一条未判定 + 后面几条理由张冠李戴」。
-            if (job.onlyItems && job.onlyItems.length) {
+            if (idxs.length) {
               const no = Number(item.n);
-              const g = (Number.isFinite(no) && no >= 1 && no <= job.onlyItems.length)
-                ? job.onlyItems[no - 1]
-                : job.onlyItems[k];
+              const g = (Number.isFinite(no) && no >= 1 && no <= idxs.length) ? idxs[no - 1] : idxs[k];
               if (g != null) item.n = g + 1;
             }
             gradedMap.get(rowNo).items.push(item);
           });
         }
-      } catch (e) { /* 单片的失败不影响其他片 */ }
+      } catch (e) { /* 单个请求的失败不影响其他 */ }
       finished++;
       const pct = Math.round(finished / total * 100);
       pbar.style.width = pct + '%'; ppct.textContent = pct + '%';
-      pmsg.textContent = `AI 判定中…（${finished}/${total} 片，并发 ${CONC}）`;
+      pmsg.textContent = `AI 判定中…（${finished}/${total} 个请求，并发 ${CONC}）`;
     });
   }
 
@@ -1389,16 +1413,33 @@ $('btnVerify').addEventListener('click',async()=>{
     pmsg.textContent = `补漏+核验并行中…（补漏 ${mDone}/${missing.length} 行）`;
   }) : Promise.resolve();
 
-  const pVerify = verifyTargets.length ? runPool(verifyTargets, CONC, async (m) => {
+  // v3.5.0：核验同样把多行合进一个请求（原来一行一个请求，真实材料要 9-20 个，
+  // 而 flash-lite 的每分钟窗口很紧，多出来的请求会互相挤掉）。合并后一般 2-3 个请求。
+  const verifyJobs = [];
+  {
+    const perReq = Math.max(1, Math.ceil(verifyTargets.length / Math.max(1, CONC)));
+    let cur = [], curChars = 0;
+    for (const m of verifyTargets) {
+      const len = (m.p.a || '').length + (m.p.b || '').length;
+      if (cur.length && (cur.length >= perReq || curChars + len > 6000)) { verifyJobs.push(cur); cur = []; curChars = 0; }
+      cur.push(m); curChars += len;
+    }
+    if (cur.length) verifyJobs.push(cur);
+  }
+  const pVerify = verifyJobs.length ? runPool(verifyJobs, CONC, async (group) => {
     try{
-      const statuses=m.idxs.map(i=>m.items[i].status);
-      const notes=m.idxs.map(i=>m.items[i].note||'');
-      const arr=await aiVerifyBatch([{...m.p, onlyItems:m.idxs, statuses, notes}]);
+      const arr=await aiVerifyBatch(group.map(m=>({...m.p, onlyItems:m.idxs,
+        statuses:m.idxs.map(i=>m.items[i].status),
+        notes:m.idxs.map(i=>m.items[i].note||'')})));
+      const byRow=new Map(group.map(m=>[m.p.row,m]));
       for(const r of arr){
         if(!r) continue;
+        const m=byRow.get(Number(r.row));
+        if(!m) continue;
         const list=Array.isArray(r.items)?r.items:[];
         list.forEach((v,k)=>{
-          const idx=m.idxs[k];
+          const no=Number(v.n);
+          const idx=(Number.isFinite(no)&&no>=1&&no<=m.idxs.length)?m.idxs[no-1]:m.idxs[k];
           if(idx==null) return;
           const it=m.items[idx];
           if(!it || v.agree!==false) return;   // 默认同意，只有明确反对才进入降级判断
@@ -1418,7 +1459,7 @@ $('btnVerify').addEventListener('click',async()=>{
       }
     }catch(e){ /* 核验异常保留初判，不让核验拖垮整次任务 */ }
     vDone++;
-    pmsg.textContent = `补漏+核验并行中…（核验 ${vDone}/${verifyTargets.length} 行，降级 ${vDown} 条）`;
+    pmsg.textContent = `补漏+核验并行中…（核验 ${vDone}/${verifyJobs.length} 批，降级 ${vDown} 条）`;
   }) : Promise.resolve();
 
   await Promise.all([pGrade, pVerify]);
