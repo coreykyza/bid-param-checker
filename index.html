@@ -121,7 +121,7 @@ details pre{background:#0f172a;color:#cbd5e1;padding:14px;border-radius:8px;over
 <div class="wrap">
   <header>
     <div>
-      <h1>🔍 招投标参数对照工具 <span class="badge">v3.2.9</span></h1>
+      <h1>🔍 招投标参数对照工具 <span class="badge">v3.3.0</span></h1>
       <div class="sub">上传 Excel → AI 逐行比对招标要求（A列）与投标响应（B列）→ C列输出结论并标红负偏离 → 导出结果</div>
     </div>
     <div id="modeTip" class="mode-tip"></div>
@@ -1175,8 +1175,12 @@ async function aiGradeBatch(pairs,attempt=1){
     return parsed.results;
   }catch(err){
     clearTimeout(tid);
-    if(attempt<=2 && !/abort/i.test(err.name+err.message)){
-      await sleep(600*attempt);
+    if(attempt<=3 && !/abort/i.test(err.name+err.message)){
+      // v3.4.0：429/RPM 限流类错误按"秒"级退避。原来固定 600ms*attempt，
+      // 对 7.5~20 RPM 的通道等于没等，连撞三次必然失败 → 该片整片落成未判定。
+      const msg = String(err.name||'') + ' ' + String(err.message||'');
+      const wait = /429|rate|limit|限流|繁忙|timeout|超时/i.test(msg) ? 6000*attempt : 1200*attempt;
+      await sleep(Math.min(wait, 25000));
       return aiGradeBatch(pairs,attempt+1);
     }
     throw err;
@@ -1306,9 +1310,15 @@ $('btnVerify').addEventListener('click',async()=>{
           const list = Array.isArray(r.items) ? r.items : [];
           list.forEach((item, k) => {
             // 片内序号 → 全局 idx（onlyItems 是 0-based 索引，it.idx 是 1-based）
+            // v3.4.0：优先用模型自己报的 n（片内第几条），其次才用数组下标。
+            // 模型偶尔少返一条或乱序时，用下标会从缺口处整体错位，表现为
+            // 「某一条未判定 + 后面几条理由张冠李戴」。
             if (job.onlyItems && job.onlyItems.length) {
-              const g = job.onlyItems[k];
-              item.n = (g != null ? g : job.onlyItems[0] + k) + 1;
+              const no = Number(item.n);
+              const g = (Number.isFinite(no) && no >= 1 && no <= job.onlyItems.length)
+                ? job.onlyItems[no - 1]
+                : job.onlyItems[k];
+              if (g != null) item.n = g + 1;
             }
             gradedMap.get(rowNo).items.push(item);
           });
@@ -1360,8 +1370,12 @@ $('btnVerify').addEventListener('click',async()=>{
         if (!gradedMap.has(rowNo)) gradedMap.set(rowNo, { row: rowNo, items: [] });
         const list = Array.isArray(r.items) ? r.items : [];
         list.forEach((item, k) => {
-          const g = m.idxs[k];
-          item.n = (g != null ? g : m.idxs[0] + k) + 1;
+          const no = Number(item.n);
+          const g = (Number.isFinite(no) && no >= 1 && no <= m.idxs.length)
+            ? m.idxs[no - 1]
+            : m.idxs[k];
+          if (g == null) return;      // 越界就不硬塞，避免把结果贴到别的条目上
+          item.n = g + 1;
           gradedMap.get(rowNo).items.push(item);
         });
       }
@@ -1411,6 +1425,47 @@ $('btnVerify').addEventListener('click',async()=>{
       a.items = buildItemStates(a.p, g);
     });
   }
+
+  /* ============ v3.4.0 限流兜底：串行慢速重试 ============
+     真实材料批量大（实测 27 行 / 238 条 / 18 片）时，一旦上游 RPM 打满，
+     阶段二和补漏都会失败，条目就永久落成「未判定」——用户看到的"很多提示AI未返回"
+     就是这个。这里严格串行（每次间隔 3s），按 7.5~20 RPM 的通道都能过，
+     把"未判定"压回到真正只有接口故障才出现的程度。 */
+  try {
+    const stillPending = [];
+    assembled.forEach(a => a.items.forEach((it, i) => { if (it.status === 'pending') stillPending.push({ p: a.p, idx: i }); }));
+    if (stillPending.length) {
+      const byRow = new Map();
+      stillPending.forEach(({ p, idx }) => {
+        if (!byRow.has(p.row)) byRow.set(p.row, { p, idxs: [] });
+        byRow.get(p.row).idxs.push(idx);
+      });
+      let done2 = 0;
+      pmsg.textContent = `限流重试中…（${stillPending.length} 条 / ${byRow.size} 行，串行）`;
+      for (const job of byRow.values()) {
+        try {
+          const arr = await aiGradeBatch([{ ...job.p, onlyItems: job.idxs }]);
+          for (const r of arr) {
+            const rowNo = Number(r.row);
+            if (!gradedMap.has(rowNo)) gradedMap.set(rowNo, { row: rowNo, items: [] });
+            const list = Array.isArray(r.items) ? r.items : [];
+            list.forEach((item, k) => {
+              const no = Number(item.n);
+              const g = (Number.isFinite(no) && no >= 1 && no <= job.idxs.length) ? job.idxs[no - 1] : job.idxs[k];
+              if (g == null) return;
+              item.n = g + 1;
+              gradedMap.get(rowNo).items.push(item);
+            });
+          }
+          const a = assembled.find(x => x.p.row === job.p.row);
+          if (a) a.items = buildItemStates(a.p, gradedMap.get(job.p.row) || { items: [] });
+        } catch (e) { /* 仍失败就保持待确认，下面统一样式化为未判定 */ }
+        done2++;
+        pmsg.textContent = `限流重试中…（${done2}/${byRow.size} 行）`;
+        await sleep(3000);
+      }
+    }
+  } catch (e) { /* 兜底自身不能拖垮整次任务 */ }
   // 核验降级重放：只对初判仍成立（未被本地裁决改判）的条目生效
   if (downgrades.length) {
     const rowMap = new Map(assembled.map(a => [a.p.row, a]));

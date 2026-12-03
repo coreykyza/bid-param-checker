@@ -209,10 +209,17 @@ def _provider_cooldown(tag):
     return False
 
 
-def _provider_start_cooldown(tag, reason=""):
+def _provider_start_cooldown(tag, reason="", fixed=False):
     """失败后进入冷却。连续失败按 2 倍指数退避（60→120→240…上限 1800s），
     成功一次即清零。目的：某条链路在服务器上长期不通时（实测 ECS→TokenFuture
-    在国内出口上很不稳定），不要每 60 秒就白试一次、每次拖慢 10-40 秒。"""
+    在国内出口上很不稳定），不要每 60 秒就白试一次、每次拖慢 10-40 秒。
+
+    fixed=True（v3.4.0）：用于「RPM 限流」这类不是链路故障的失败。
+    实测场景（商汤 sn，7.5 RPM）：一次批量核验 18 片并发打过去，前几次 429 就把
+    冷却推到 120/240/480s，之后所有请求都跳过该通道，只能落余额很薄的付费通道 →
+    整批成片变成「AI 未返回判定」。RPM 限流等一个节奏就能过，所以用固定短冷却
+    （LLM_<TAG>_RPM_COOLDOWN_SEC，默认 8s），不做指数累加。
+    """
     env_key = f"LLM_{tag.upper()}_COOLDOWN_SEC" if tag else "LLM_COOLDOWN_SEC"
     try:
         base = int(_cfg(env_key, default="60"))
@@ -220,11 +227,18 @@ def _provider_start_cooldown(tag, reason=""):
         base = 60
     fails = _PROVIDER_FAILS.get(tag, 0) + 1
     _PROVIDER_FAILS[tag] = fails
-    try:
-        cap = int(_cfg("LLM_COOLDOWN_MAX_SEC", default="1800"))
-    except ValueError:
-        cap = 1800
-    sec = min(max(0, base) * (2 ** min(fails - 1, 6)), cap)
+    if fixed:
+        rpm_key = f"LLM_{tag.upper()}_RPM_COOLDOWN_SEC" if tag else "LLM_RPM_COOLDOWN_SEC"
+        try:
+            sec = max(1, int(_cfg(rpm_key, default="8")))
+        except ValueError:
+            sec = 8
+    else:
+        try:
+            cap = int(_cfg("LLM_COOLDOWN_MAX_SEC", default="1800"))
+        except ValueError:
+            cap = 1800
+        sec = min(max(0, base) * (2 ** min(fails - 1, 6)), cap)
     _PROVIDER_COOL[tag] = time.time() + sec
     return sec
 
@@ -378,6 +392,41 @@ def _provider_try_acquire(tag):
         else:
             st["skipped"] += 1
     return ok
+
+
+# ---- v3.4.0：provider 最小调用间隔（限速率，不只是限并发）----
+# 背景：并发闸只控「同时在途数」，控不住「每秒发出多少」。
+# 商汤 sn 实测约 20 RPM 可用，18 片分片按 2 路并发打过去 ≈ 40 RPM → 连续 429 →
+# 冷却 → 请求全跳过它 → 整批落成「AI 未返回判定」。
+# 这里按 provider 做全局节拍：距上次放行不足 interval 就本地等，等够才发。
+_PROVIDER_PACE = {}
+_PACE_LOCK = threading.Lock()
+
+
+def _provider_pace(tag):
+    """按 LLM_<TAG>_MIN_INTERVAL_SEC 限制该 provider 的最小调用间隔（0=不限）。"""
+    try:
+        return max(0.0, float(_cfg(f"LLM_{tag.upper()}_MIN_INTERVAL_SEC", default="0") or 0))
+    except ValueError:
+        return 0.0
+
+
+def _provider_wait_pace(tag):
+    """阻塞到该 provider 的节拍窗口，返回实际等待秒数（用于日志）。"""
+    interval = _provider_pace(tag)
+    if interval <= 0:
+        return 0.0
+    with _PACE_LOCK:
+        now = time.time()
+        last = _PROVIDER_PACE.get(tag, 0.0)
+        wait = last + interval - now
+        if wait > 0:
+            # 单次最多等一个完整间隔，避免异常情况下把请求挂死
+            wait = min(wait, interval)
+            time.sleep(wait)
+            now = time.time()
+        _PROVIDER_PACE[tag] = now
+    return wait
 
 
 def _provider_release(tag):
@@ -793,6 +842,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sys.stderr.write(f"[route] {entry} provider[{ptag or 'main'}] 并发已满({_provider_limit(ptag)[0]}路)，跳过该 provider 其余条目\n")
                 failed_tags.add(ptag)
                 continue
+            # v3.4.0：控速率（不只是并发）。RPM 紧的通道靠这个节拍，否则批量分片必被 429。
+            _w = _provider_wait_pace(ptag)
+            if _w > 0.05:
+                sys.stderr.write(f"[route] provider[{ptag}] 节拍等待 {_w:.1f}s\n")
             try:
                 payload = {
                     "model": real_model,
@@ -855,7 +908,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # 下一轮请求仍从池首位（tf）开始尝试。
                         sys.stderr.write(f"[route] {entry} 瞬时 429 限流，本轮跳过（不拉黑）\n")
                         if ptag:   # 非主 provider 的 429 也计入冷却，避免每轮都撞
-                            _provider_start_cooldown(ptag)
+                            # v3.4.0：RPM 限流用固定短冷却，不能指数累加 ——
+                            # 否则几次 429 就把该通道冷却到几分钟，整批任务全落成"未判定"。
+                            cool = _provider_start_cooldown(ptag, "rpm", fixed=True)
+                            sys.stderr.write(f"[route] provider[{ptag}] RPM 限流，固定冷却 {cool}s\n")
                         continue
                     if e.code == 429 or (e.code in (401, 403) and (quota_gone or never_on)):
                         _mark_dead(entry, f"HTTP {e.code}: {detail}")
