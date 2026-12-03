@@ -136,10 +136,11 @@ const MODELS_RAW = splitPool(cfg('LLM_MODEL_POOL'), MODEL_NAME);
 const VERIFY_MODELS = splitPool(cfg('LLM_VERIFY_POOL'), VERIFY_MODEL);
 
 // v3.3.0：池策略（对齐 server.py）——fast=火山优先/tf 兜底（默认），free=tf 优先/火山兜底
+// v3.3.5：sn（商汤内部通道）与火山同属主档，按 .env 原顺序保序排前（对齐 server.py 同名改动）
 function applyPoolStrategy(pool) {
   const strat = String(cfg('LLM_POOL_STRATEGY') || 'fast').trim().toLowerCase();
   if (strat === 'free') return pool;
-  const isMain = m => !m.includes(':');
+  const isMain = m => !m.includes(':') || m.toLowerCase().startsWith('sn:');
   const main = pool.filter(isMain);
   const other = pool.filter(m => !isMain(m));
   return (main.length && other.length) ? main.concat(other) : pool;

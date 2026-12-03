@@ -1,5 +1,45 @@
 # Changelog
 
+## [3.3.5] - 2026-12-03 · 接入商汤内部通道（sn），排路由第一位
+
+接入 `https://token.sensenova.cn/v1`（用户提供，额度大）。要求排池首位，但旧版 `_apply_pool_strategy`
+在 `fast` 策略下会把**所有带 tag 的条目重排到火山之后** —— 直接把 sn 写在 `LLM_MODEL_POOL` 第一位会被静默挪到队尾，
+"放第一位"形同虚设。因此改两处代码：
+
+- `_apply_pool_strategy`：`sn` 豁免重排，与火山同属"主档"，按 `.env` 里写的相对顺序保序排前。
+  `tools/回归验证.js` 的 `applyPoolStrategy` 同步（不一致会导致回归跑的池和生产不同）。
+- `_tier_class`：新增 `sn` 独立档，避免和 tf 国内通道在 `_rotate_within_tier` 里互轮。
+
+通道实测（2026-12-03，60+ 次调用）：
+
+| 模型 | 单发延迟 | 5 条判定质量 | 可用性 |
+|---|---|---|---|
+| `sensenova-6.8-flash-lite` | 1.5-4s | 满分 5/5 | ✅ 7.5 RPM 稳定 8/8 |
+| `sensenova-6.8-flash` | 3.5-5.2s | 满分 5/5 | ✅ 可用 |
+| `deepseek-flash` | — | — | ❌ 持续 429 tpm/rpm |
+| `kimi-k3` | — | — | ❌ 持续 429 tpm/rpm |
+| `glm-5.3` | — | — | ❌ 429 EndpointRPMExceeded（RPM=0） |
+| `sensenova-u1.6-lite` | — | — | 只出图，不做文本 |
+
+关键约束（已写进 .env 注释，改配置前必看）：
+
+- **thinking 只能 `enabled`**，传 `disabled` 直接 400（`field Thinking.Type invalid, should be one of: enabled`）。
+  所以**故意不配 `LLM_SN_THINKING`**（留空 = 不发该参数 = 商汤默认开思考）。代价是每请求多烧 100-200 reasoning tokens，全局 `LLM_MAX_TOKENS=8192` 够用。
+- **RPM 很紧**：实测 7.5 RPM 稳定；6 路并发只成 4/13。故 `LLM_SN_MAX_CONCURRENCY=2`、`QUEUE_WAIT=2`。
+  溢出流量快速降级到火山，不硬顶。
+- 支持 `response_format=json_object` / `temperature=0` / 保留 system 消息 → 不需要 `PROMPT_STYLE=merged`（与 tf 的 cn 通道相反）。
+
+验证（本地）：材料一 **14/7**、材料二 **13/8**，与基线完全一致；两份结果表 5 条验收全过。
+生产路径压测 12 发 / 并发 6：**12/12 成功**，JSON 结构全对，模型分布 sn 4 + 火山 glm-5-3-flash 8。
+
+新增 `tools/update-server-sn.ps1`：只更 server.py + 幂等追加 `.env` 的 sn 配置。
+key 通过 `-SnKey` 参数传入，**不写死在脚本里**（避免推公开仓库泄露）。
+`.env` 改写已离线仿真验证幂等（129→130→130 行）且不丢原有行。
+
+> 2026-12-03 当天实测到的通道全貌：火山 main 429 SetLimitExceeded（额度耗尽）、
+> tf 403 `GROUP_DELETED`、tfds/tfcn/tfkm 502 上游不可用、pay 余额仅 ¥9.86。
+> **sn 是当时唯一稳定可用的主通道** —— 这不只是"排第一"的偏好问题了。
+
 ## [3.3.4] - 2026-12-02 · 探活改为 4 小时一次 + 补充当前状态总览
 
 - 探活间隔 900s → **14400s（4 小时）**，成本降到约 ¥1/月。请求侧熔断（60→1800s 指数退避）本来就是主要兜底，探活只负责"恢复后自动解锁"，4 小时够用。

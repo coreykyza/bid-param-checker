@@ -408,6 +408,8 @@ def _tier_class(entry):
         return "gpt"        # 真 API 的 gpt 系
     if tag == "pay":
         return "pay"        # DeepSeek 官方付费：单独一档，不参与 tf 通道的轮转
+    if tag == "sn":
+        return "sn"        # 商汤内部通道：单独一档，只在自己两条模型间轮转
     if tag:
         return "cn"         # tf 国内通道（免费额度档，互为等价，可互轮）
     return "main"           # 火山（免费额度主档）
@@ -524,12 +526,18 @@ def _apply_pool_strategy(pool):
     fast（默认）：火山优先，tf 各通道排后面当"免费额度兜底"——
         平时快；火山额度用满（SetLimitExceeded）时自动降级到 tf，服务不中断。
     free：tf 优先，火山兜底——省火山额度，代价是整轮慢 3-5 倍。
+
+    v3.3.5：sn（商汤内部通道）跟火山同属"主档"，按 .env 里写的相对顺序保序排前。
+        理由：fast 会把所有带 tag 的条目重排到火山之后，若不做豁免，.env 里把
+        sn 写在池首位会被静默挪到队尾，用户"放第一位"的要求直接失效。
     """
     strat = _cfg("LLM_POOL_STRATEGY", default="fast").strip().lower()
     if strat != "free":
         main, other = [], []
         for m in pool:
-            (other if _provider_tag(m) else main).append(m)
+            t = _provider_tag(m)
+            # sn 视为主档（真 API、额度大、单发 1.5-4s），与火山一起保序排前
+            (other if (t and t != "sn") else main).append(m)
         if main and other:
             return main + other
     return pool
