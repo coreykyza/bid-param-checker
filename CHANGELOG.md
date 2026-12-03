@@ -1,5 +1,36 @@
 # Changelog
 
+## [3.3.6] - 2026-12-03 · sn 只保留 flash-lite + 修部署脚本 TLS 下载失败
+
+用户在 ECS 上执行部署命令时失败：
+
+```
+The requested host does not match any Subject/Alternative Names (SANs) on TLS certificate
+[0c63924397...] in use with this connection
+```
+
+原因：`cdn.jsdmirror.com` 会 302 到 `fastly.jsdelivr.net`，而 Windows PowerShell 5.1 默认只协商
+TLS 1.0 —— 跳转后的证书校验直接失败。跟代码无关，是下载链路的问题。
+
+修复：
+
+- 脚本开头强制 `[Net.ServicePointManager]::SecurityProtocol = Tls12`（含 Tls11 的降级兜底）。
+- 下载源重排：`cdn.jsdelivr.net`（官方，证书正常）打头，`jsdmirror` 从首位撤下。
+  新增 `gcore` / `testingcf` / `raw.gitmirror` / `gh-proxy` 备用源。
+- 增加 `curl.exe` 兜底（Windows 10 1803+ / Server 2019+ 自带，证书链走系统存储，比 PS 老栈稳）。
+- 全部失败时不再抛一句冷冰冰的异常，而是给出**手动落盘 + 手改 .env 的完整步骤**。
+- 修一个真 bug：`param()` 之前有 `$ErrorActionPreference`，PowerShell 要求 param 是首个可执行语句，
+  顺序错了会让 `-SnKey` 参数失效。
+
+配置变更（用户 2026-12-03 指定）：
+
+- `LLM_MODEL_POOL` 里 sn 只留 **`sn:sensenova-6.8-flash-lite`** 一条，`sensenova-6.8-flash` 移出池
+  （质量同分但慢 1-2s，没必要留两条占 RPM）。
+- `LLM_VERIFY_POOL` 同步只保留 lite 一条兜底。
+
+验证：材料一 **14/7**、材料二 **13/8**，与基线一致；两份结果表 5 条验收全过。
+耗时反而更短（材料一 33.1s / 材料二 20.3s）。
+
 ## [3.3.5] - 2026-12-03 · 接入商汤内部通道（sn），排路由第一位
 
 接入 `https://token.sensenova.cn/v1`（用户提供，额度大）。要求排池首位，但旧版 `_apply_pool_strategy`
