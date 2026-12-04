@@ -201,9 +201,12 @@ async function callWithFallback(pool, body) {
   // 用法：VIA_PROXY=http://127.0.0.1:8765 node tools/回归验证.js rows.json out.json
   const PROXY = process.env.VIA_PROXY || '';
   if (PROXY) {
+    // 线上代理需要访问口令（客户地址里的 ?t=xxx），用 VIA_TOKEN 传
+    const hdr = { 'Content-Type': 'application/json' };
+    if (process.env.VIA_TOKEN) hdr['X-Access-Token'] = process.env.VIA_TOKEN;
     const resp = await fetch(PROXY.replace(/\/$/, '') + '/api/grade', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: hdr,
       body: JSON.stringify({
         poolMode: process.env.POOL_MODE || 'cn',
         repair: process.env.REPAIR === '1' ? 1 : 0,
@@ -375,9 +378,12 @@ async function verify(rows) {
   // VIA_PROXY 时核验也走代理（role=verify），保证测的是线上同一条链路
   const PROXY = process.env.VIA_PROXY || '';
   if (PROXY) {
+    // 线上代理需要访问口令（客户地址里的 ?t=xxx），用 VIA_TOKEN 传
+    const hdr = { 'Content-Type': 'application/json' };
+    if (process.env.VIA_TOKEN) hdr['X-Access-Token'] = process.env.VIA_TOKEN;
     const resp = await fetch(PROXY.replace(/\/$/, '') + '/api/grade', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: hdr,
       body: JSON.stringify({ role: 'verify', repair: 1, messages: body.messages }),
       signal: AbortSignal.timeout(300000)
     });
