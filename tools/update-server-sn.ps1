@@ -9,7 +9,7 @@
 #   .Content 是 byte[]，iex 会报「无法将 System.Byte[] 转换为 System.String」。
 #   正确姿势：先落盘再执行，并把 key 作为参数传进去（key 不写在这份脚本里，避免公开泄露）：
 #     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-#     iwr 'https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.5.0/tools/update-server-sn.ps1' -OutFile $env:TEMP\upd_sn.ps1 -UseBasicParsing
+#     iwr 'https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@4a04c6771a515af4a3de72f43396d4f9e576f9a0/tools/update-server-sn.ps1' -OutFile $env:TEMP\upd_sn.ps1 -UseBasicParsing
 #     powershell -ExecutionPolicy Bypass -File $env:TEMP\upd_sn.ps1 -SnKey 'sk-你的商汤key'
 #
 # 【TLS 说明】Windows PowerShell 5.1 默认只协商 TLS 1.0，访问 jsDelivr 会报
@@ -21,7 +21,8 @@
 param(
   [Parameter(Mandatory = $false)][string]$SnKey = '',
   [string]$SnBase = 'https://token.sensenova.cn/v1',
-  [string]$Tag = 'v3.5.0'
+  # 锁 commit SHA：jsDelivr 对新 tag 有生效延迟，用 SHA 才能立刻拿到本次 server.py
+  [string]$Tag = '4a04c6771a515af4a3de72f43396d4f9e576f9a0'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -119,7 +120,7 @@ if (-not $ok -and (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
 if (-not $ok) {
   throw @'
 所有下载源均失败。手动方案（在服务器上执行，任选一条能通的）：
-  1) 浏览器打开 https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@v3.5.0/server.py
+  1) 浏览器打开 https://cdn.jsdelivr.net/gh/coreykyza/bid-param-checker@4a04c6771a515af4a3de72f43396d4f9e576f9a0/server.py
      全选复制 → 保存为 C:\bidcheck\server.py（UTF-8）
   2) 或先在本机下载再传上去
 然后手动在 C:\bidcheck\.env 末尾追加：
