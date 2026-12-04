@@ -27,6 +27,7 @@ h1 .badge{font-size:11px;font-weight:600;padding:3px 9px;border-radius:20px;back
 .mode-tip.show{display:flex}
 .mode-tip.demo{background:var(--amber-bg);color:var(--amber);border:1px solid #fde68a}
 .mode-tip.live{background:var(--green-bg);color:var(--green);border:1px solid #a7f3d0}
+.mode-tip .mtxt{line-height:1.6;text-align:left;align-self:flex-start}
 .dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
 .grid{display:grid;grid-template-columns:340px 1fr;gap:18px;align-items:start}
 @media(max-width:900px){.grid{grid-template-columns:1fr}}
@@ -121,7 +122,7 @@ details pre{background:#0f172a;color:#cbd5e1;padding:14px;border-radius:8px;over
 <div class="wrap">
   <header>
     <div>
-      <h1>🔍 招投标参数对照工具 <span class="badge">v3.5.1</span></h1>
+      <h1>🔍 招投标参数对照工具 <span class="badge">v3.5.2</span></h1>
       <div class="sub">上传 Excel → AI 逐行比对招标要求（A列）与投标响应（B列）→ C列输出结论并标红负偏离 → 导出结果</div>
     </div>
     <div id="modeTip" class="mode-tip"></div>
@@ -142,7 +143,6 @@ details pre{background:#0f172a;color:#cbd5e1;padding:14px;border-radius:8px;over
         <div class="fileinfo" id="fileinfo"></div>
 
         <div class="opts">
-          <div class="opt-row"><span>判定模型</span><select id="modelMode" style="width:150px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;background:#fff"><option value="cn">（快）国内模型</option><option value="gpt">（慢但准）gpt</option></select></div>
           <div class="opt-row"><span>单次核验行数上限</span><input type="number" id="maxRows" value="100" min="1" max="500"></div>
           <div class="opt-row" style="display:none"><span>每批发送行数</span><input type="number" id="batchSize" value="5" min="1" max="50"></div>
           <div class="opt-row" style="display:none"><span>并发请求数</span><input type="number" id="concurrency" value="3" min="1" max="8"></div>
@@ -885,9 +885,15 @@ async function detectMode(){
   const tip=$('modeTip');
   if(S.mode==='live'){
     tip.className='mode-tip show live';
-    let model='glm-4-flash';
-    try{ const d=await (await fetch(url+'/health')).json(); model=d.model||model; }catch(e){}
-    tip.innerHTML=`<span class="dot"></span>真实核验已就绪 · 模型 ${esc(model)}`;
+    // v3.5.2：固定展示「判定模型 / 核验模型」两行，取服务端 /health 的真实值
+    let jm='-', vm='-';
+    try{
+      const d=await (await fetch(url+'/health')).json();
+      const clean=x=>String(x||'-').replace(/^[a-zA-Z_]+:/,'');
+      jm=clean(d.model || (d.model_pool||[])[0]);
+      vm=clean(d.verify_model || (d.verify_pool||[])[0]);
+    }catch(e){}
+    tip.innerHTML=`<span class="dot"></span><span class="mtxt">判定模型：${esc(jm)}<br>核验模型：${esc(vm)}</span>`;
   } else if(S.mode==='nKey'){
     tip.className='mode-tip show demo';
     tip.innerHTML='<span class="dot"></span>代理已启动但未配置 API Key · 将使用演示模式';
@@ -1141,15 +1147,10 @@ function accessHeaders(){
   if(t){ try{ localStorage.setItem('bc_token',t); }catch(e){} }
   return t?{'Content-Type':'application/json','X-Access-Token':t}:{'Content-Type':'application/json'};
 }
-/* 模型选择：只控制【判定】模型。gpt=判定走 tf:gpt 池（慢但准）；cn=判定走国内火山池（快）。
-   【核验】恒定走国内(火山)池，与下拉无关，服务端固定，故核验请求不带 poolMode。记忆用户上次选择。 */
-function poolMode(){
-  const v = localStorage.getItem('modelMode') || 'cn';
-  return (v === 'gpt') ? 'gpt' : 'cn';
-}
-(async()=>{
-  try{ const el=$('modelMode'); if(el){ el.value = poolMode(); el.addEventListener('change',()=>localStorage.setItem('modelMode', el.value)); } }catch(e){}
-})();
+/* v3.5.2：判定通道已固定为商汤 sn:sensenova-6.8-flash-lite（服务端 .env 里的池首位），
+   前端不再提供「判定模型」下拉 —— 留着只会让人以为能切，实际池里只有这一个。
+   请求仍带 poolMode:'cn'，服务端据此走国内档（sn 在主档内）。 */
+function poolMode(){ return 'cn'; }
 async function aiGradeBatch(pairs,attempt=1,repair=false){
   const url=$('proxyUrl').value.replace(/\/$/,'')+'/api/grade';
   const ctl=new AbortController(); const tid=setTimeout(()=>ctl.abort(),120000);
