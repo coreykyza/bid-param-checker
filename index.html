@@ -121,7 +121,7 @@ details pre{background:#0f172a;color:#cbd5e1;padding:14px;border-radius:8px;over
 <div class="wrap">
   <header>
     <div>
-      <h1>🔍 招投标参数对照工具 <span class="badge">v3.5.0</span></h1>
+      <h1>🔍 招投标参数对照工具 <span class="badge">v3.5.1</span></h1>
       <div class="sub">上传 Excel → AI 逐行比对招标要求（A列）与投标响应（B列）→ C列输出结论并标红负偏离 → 导出结果</div>
     </div>
     <div id="modeTip" class="mode-tip"></div>
@@ -145,7 +145,7 @@ details pre{background:#0f172a;color:#cbd5e1;padding:14px;border-radius:8px;over
           <div class="opt-row"><span>判定模型</span><select id="modelMode" style="width:150px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;background:#fff"><option value="cn">（快）国内模型</option><option value="gpt">（慢但准）gpt</option></select></div>
           <div class="opt-row"><span>单次核验行数上限</span><input type="number" id="maxRows" value="100" min="1" max="500"></div>
           <div class="opt-row" style="display:none"><span>每批发送行数</span><input type="number" id="batchSize" value="5" min="1" max="50"></div>
-          <div class="opt-row" style="display:none"><span>并发请求数</span><input type="number" id="concurrency" value="5" min="1" max="12"></div>
+          <div class="opt-row" style="display:none"><span>并发请求数</span><input type="number" id="concurrency" value="3" min="1" max="8"></div>
           <div class="opt-row" style="display:none;margin-bottom:0"><span>代理地址</span><input type="text" id="proxyUrl" value="http://127.0.0.1:8765" style="width:150px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px"></div>
         </div>
 
@@ -1278,7 +1278,10 @@ $('btnVerify').addEventListener('click',async()=>{
      3) 结果合并后重跑装配（本地规则会再覆盖一次，保证一致性）。*/
   // v3.5.0：默认并发 5 —— 商汤 flash-lite 实测并发上限就是 5 路（第 6 路起立刻 429
   // rps exhausted）。再往上调不会更快，只会把分片打成失败再补跑，反而更慢。
-  const CONC = Math.max(1, parseInt($('concurrency')?.value) || 5);
+  // v3.5.1：默认并发 3。请求数 ≈ 并发数（多行合并），而 sn 的限流是按「每分钟请求数」
+  // 算的（实测 9-10 个/分钟就 429），并发 5 会让两个任务叠起来就撞窗。
+  // 并发 3 → 17 行只需 4 个请求，实测 7.4s（并发 5 是 33s）。
+  const CONC = Math.max(1, parseInt($('concurrency')?.value) || 3);
   const SHARD = 8;
 
   // 阶段一：本地预判（同步，毫秒级）

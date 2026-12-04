@@ -395,7 +395,7 @@ async function verify(rows) {
 /* ---------- 4. 主流程：本地预判 + 并发 ---------- */
 (async () => {
   const rows = JSON.parse(fs.readFileSync(rowsFile, 'utf8'));
-  const CONC = parseInt(process.env.CONC || '4', 10);
+  const CONC = parseInt(process.env.CONC || '3', 10);
   const SHARD = parseInt(process.env.SHARD || '8', 10);
   console.log(`共 ${rows.length} 行待核验，并发 ${CONC}`);
 

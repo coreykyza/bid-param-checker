@@ -1,9 +1,11 @@
-﻿# bid-param-checker v3.5.0 后端更新：server.py + .env 增加商汤内部通道（sn）
+﻿# bid-param-checker v3.5.1 后端更新：server.py + .env 增加商汤内部通道（sn）
 #
 # 用途：v3.3.5 让 sn 与火山同属"主档"，在 .env 里写在池首位就真的排第一
 #   （旧版 fast 策略会把所有带 tag 的条目重排到火山之后，写第一位会失效）。
 #   v3.3.6 只保留 sn 的 flash-lite 一个模型（用户 2026-12-03 指定），并修掉
 #   「TLS 证书 SAN 不匹配 / 下载源跳转」导致的下载失败。
+#   v3.5.1 按「每分钟请求数」限流重做本地排队：实测商汤卡的是 RPM（约 9-10 个/分钟），
+#   与 token 多少无关（连发 9 个、累计仅 11.5k token 就 429）。
 #
 # 【执行方式】不要用 iex(iwr...).Content —— CDN 用 application/octet-stream 返回，
 #   .Content 是 byte[]，iex 会报「无法将 System.Byte[] 转换为 System.String」。
@@ -125,18 +127,20 @@ if (-not $ok) {
   2) 或先在本机下载再传上去
 然后手动在 C:\bidcheck\.env 末尾追加：
   LLM_EXTRA_TAGS=（原有内容末尾加 ,SN）
+  LLM_MAX_TOKENS=8192
   LLM_MODEL_POOL 首位插入 sn:sensenova-6.8-flash-lite
   LLM_SN_API_KEY=<你的key>
   LLM_SN_BASE_URL=https://token.sensenova.cn/v1
   LLM_SN_THINKING=disabled
-  LLM_SN_MAX_CONCURRENCY=4
+  LLM_SN_RPM_LIMIT=8
+  LLM_SN_MAX_CONCURRENCY=3
   LLM_SN_QUEUE_WAIT=20
   LLM_SN_BURST=1
   LLM_SN_FAST_INTERVAL_SEC=0.35
   LLM_SN_MIN_INTERVAL_SEC=0.5
   LLM_SN_RETRIES=4
   LLM_SN_TIMEOUT=60
-  LLM_SN_TPM_BUDGET=70000
+  LLM_SN_TPM_BUDGET=0
   LLM_SN_RPM_COOLDOWN_SEC=8
 最后重启：C:\Program Files\Python312\python.exe server.py
 '@
@@ -163,19 +167,19 @@ if (-not $foundTags) {
   Write-Host '  EXTRA_TAGS 缺失，已追加一行（含 SN）'
 }
 
-# 3a2) MAX_TOKENS：8192 -> 16384。sn 开 thinking 时 reasoning 能烧到 5000-8192，
-#      8192 总额度下 content 被挤掉，返回截断 JSON → 前端报「返回内容为空」/未判定。
+# 3a2) MAX_TOKENS 统一 8192。判定已关思考（thinking=disabled），输出就是纯 JSON；
+#      16384 会把上游的「每分钟配额」预扣吃满，5 路并发直接撞 tpm 429。
 $hasMT = $false
 for ($i = 0; $i -lt $lines.Count; $i++) {
   if ($lines[$i] -match '^\s*LLM_MAX_TOKENS\s*=\s*(\d+)') {
     $hasMT = $true
-    if ([int]$matches[1] -lt 16384) {
-      $lines[$i] = 'LLM_MAX_TOKENS=16384'
-      Write-Host '  MAX_TOKENS 提升到 16384（防 thinking 吃光额度）'
+    if ([int]$matches[1] -ne 8192) {
+      $lines[$i] = 'LLM_MAX_TOKENS=8192'
+      Write-Host '  MAX_TOKENS 归一到 8192（关思考后够用，且不吃满配额）'
     }
   }
 }
-if (-not $hasMT) { $lines += 'LLM_MAX_TOKENS=16384' }
+if (-not $hasMT) { $lines += 'LLM_MAX_TOKENS=8192' }
 
 # 3b) MODEL_POOL：剔除已有 sn: 条目 → 只插 flash-lite 到队首（2026-12-03 用户指定只用 lite）
 $foundPool = $false
@@ -224,14 +228,18 @@ $lines = @($kept)
 # v3.5.0 的 sn 配置块（幂等：每次部署整块重建，旧的 LLM_SN_* 行上面已被删干净）
 $block = @"
 
-# ---- 商汤内部通道（sn）：v3.5.0 判定主通道，只用 flash-lite ----
-# 实测 2026-12-03：并发上限 5 路（第 6 路起 429 rps exhausted）；每分钟 token 窗口约 70k。
+# ---- 商汤内部通道（sn）：v3.5.1 判定主通道，只用 flash-lite ----
+# 实测 2026-12-03：① 瞬时并发上限 5 路（第 6 路起 429 rps exhausted）；
+#   ② 真正的瓶颈是「每分钟请求数」≈ 9-10 个（连发 9 个、累计仅 11.5k token 就撞
+#      inference exceeds tpm/rpm limit），与 token 多少基本无关。
+#   所以本地按 RPM_LIMIT 排队，宁可多等几秒也不撞墙重试（撞一次要挂 20-25 秒）。
 # 关思考：开思考时 reasoning 要烧 10-20 秒，还会把 max_tokens 吃光导致 JSON 截断，
 #   而逐条判定结果与关思考一致（21 行材料 21/21 相同），所以判定一律关思考。
 LLM_SN_API_KEY=$SnKey
 LLM_SN_BASE_URL=$SnBase
 LLM_SN_THINKING=disabled
-LLM_SN_MAX_CONCURRENCY=4
+LLM_SN_RPM_LIMIT=8
+LLM_SN_MAX_CONCURRENCY=3
 LLM_SN_QUEUE_WAIT=20
 LLM_SN_BURST=1
 LLM_SN_FAST_INTERVAL_SEC=0.35
@@ -243,7 +251,7 @@ LLM_SN_TPM_RETRY_SLEEP=8
 LLM_SN_TPM_RETRY_SLEEP_MAX=25
 LLM_SN_RPM_COOLDOWN_SEC=8
 LLM_SN_TIMEOUT=60
-LLM_SN_TPM_BUDGET=70000
+LLM_SN_TPM_BUDGET=0
 "@
 $lines += ($block -split "`r?`n")
 # 无 BOM 写入：PS 5.1 的 `Set-Content -Encoding UTF8` 会加 BOM，普通 utf-8 读会让首行 key 变成

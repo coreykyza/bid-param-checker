@@ -504,12 +504,25 @@ def _est_tokens(text):
 
 
 def _provider_wait_budget(tag, est):
-    """按 60 秒滑动窗口做 token 记账；超预算就等到最早那笔滑出窗口。返回等待秒数。"""
+    """60 秒滑动窗口「双约束」，超了就在本地排队，绝不撞上游。
+
+    ① 请求数（主约束）：商汤 flash-lite 实测 60s 内约 9-10 个请求就 429
+       （连发 9 个、累计才 11.5k token 就撞 `tpm/rpm limit`），
+       说明真正卡的是 RPM 而不是 token。按 LLM_<TAG>_RPM_LIMIT 记账。
+    ② token（次要，默认 0 关闭）：个别通道按 token 计费限流时才开。
+
+    返回累计等待秒数（用于日志）。
+    """
+    T = tag.upper()
     try:
-        budget = int(_cfg(f"LLM_{tag.upper()}_TPM_BUDGET", default="0") or 0)
+        rpm = int(_cfg(f"LLM_{T}_RPM_LIMIT", default="0") or 0)
+    except ValueError:
+        rpm = 0
+    try:
+        budget = int(_cfg(f"LLM_{T}_TPM_BUDGET", default="0") or 0)
     except ValueError:
         budget = 0
-    if budget <= 0 or est <= 0:
+    if (rpm <= 0 and budget <= 0) or est < 0:
         return 0.0
     waited = 0.0
     while True:
@@ -519,10 +532,13 @@ def _provider_wait_budget(tag, est):
             while dq and dq[0][0] < now - 60:
                 dq.popleft()
             used = sum(t for _, t in dq)
-            if used + est <= budget or not dq:
+            over_cnt = rpm > 0 and len(dq) >= rpm
+            over_tok = budget > 0 and used + est > budget
+            if not over_cnt and not over_tok:
                 dq.append((now, est))
                 return waited
             wait = max(0.2, dq[0][0] + 60 - now + 0.05)
+        # 分片等待：每 5s 重新评估，避免一次性睡死
         wait = min(wait, 5.0)
         time.sleep(wait)
         waited += wait
@@ -1015,7 +1031,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # 直接切下一个模型等于把这一片白丢，单通道场景下必然掉条。
                 retries = _entry_retries(ptag)
                 # 本请求的 token 估算（prompt + 预期输出），用于 TPM 预算窗
-                _est = _est_tokens(json.dumps(messages, ensure_ascii=False)) + 300
+                # 预算按「prompt + max_tokens」记账：多数厂商按 max_tokens 预扣配额，
+                # 只算 prompt 会严重低估 → 5 路并发各自预约 16384 直接把窗口吃穿，
+                # 表现为偶发 tpm 429 + 花 25s 重试。宁可本地多排几秒，也不要撞墙。
+                _mt = int(_cfg("LLM_MAX_TOKENS", default="8192"))
+                _est = _est_tokens(json.dumps(messages, ensure_ascii=False)) + _mt
                 for attempt in range(retries):
                     if attempt == 0:
                         _bw = _provider_wait_budget(ptag, _est)
